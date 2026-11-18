@@ -575,10 +575,11 @@ function onEdit(e) {
       editedRow >= CONFIG.OUTPUT_START_ROW &&
       e.value === 'TRUE') {
 
-      // Read stock code (Col J = col 10), GTT price (Col O = col 15), and Status (Col K = col 11)
-      const ticker = sheet.getRange(editedRow, 10).getValue();
-      const gttPrice = sheet.getRange(editedRow, 15).getValue();
-      const rawSignal = sheet.getRange(editedRow, 11).getValue(); // Col K: Status
+      // Read Stock Code (Col J), Status (Col K), and GTT Price (Col O) in a single batch read (Cols J to O = 6 cols)
+      const rowData = sheet.getRange(editedRow, 10, 1, 6).getValues()[0];
+      const ticker = rowData[0];      // Col J (idx 0)
+      const rawSignal = rowData[1];   // Col K (idx 1)
+      const gttPrice = rowData[5];    // Col O (idx 5)
 
       if (!ticker || ticker === '') return; // Safety: skip empty row
 
@@ -599,8 +600,8 @@ function onEdit(e) {
       const numGttPrice = (gttPrice !== '' && gttPrice !== null && !isNaN(gttPrice)) ? Number(gttPrice) : (gttPrice || '');
       gttSheet.getRange(nextRow, GTT_CONFIG.TICKER_COL, 1, 3).setValues([[ticker, numGttPrice, signalShort]]);
 
-      // Add checkboxes (Col J & Col L) for this new row
-      refreshGttCheckboxes(gttSheet);
+      // Populate S.No. (Col A) and checkboxes (Col J & Col L) ONLY for this newly added row
+      populateSingleGttRowCheckboxes(gttSheet, nextRow);
 
       // Clear the stock's row from Scanner (Cols J:Q and Col I only, leave Col A-H untouched)
       sheet.getRange(editedRow, CONFIG.OUTPUT_START_COL, 1, CONFIG.OUTPUT_NUM_COLS).clearContent();
@@ -849,22 +850,31 @@ function populateGttCheckboxes(sheet, startRow, numRows, processedData) {
     .requireCheckbox()
     .build();
 
+  const validations = [];
+  const values = [];
+  const backgrounds = [];
+
   for (let i = 0; i < numRows; i++) {
-    const row = startRow + i;
     const item = processedData[i];
     const isBuyEligible = (item.sortGroup === 1 || item.sortGroup === 2); // Bullish or Bearish Triggered
 
-    const cell = sheet.getRange(row, CONFIG.GTT_SELECT_COL);
     if (isBuyEligible) {
-      cell
-        .setDataValidation(checkboxValidation)
-        .setValue(false)
-        .setBackground('#FEFCE8')   // Soft yellow
-        .setHorizontalAlignment('center');
+      validations.push([checkboxValidation]);
+      values.push([false]);
+      backgrounds.push(['#FEFCE8']); // Soft yellow
     } else {
-      cell.clearContent().clearDataValidations().setBackground(null);
+      validations.push([null]);
+      values.push(['']);
+      backgrounds.push([null]);
     }
   }
+
+  const colIRange = sheet.getRange(startRow, CONFIG.GTT_SELECT_COL, numRows, 1);
+  colIRange
+    .setDataValidations(validations)
+    .setValues(values)
+    .setBackgrounds(backgrounds)
+    .setHorizontalAlignment('center');
 }
 
 /**
@@ -952,10 +962,45 @@ function setupGttTrackerSheet() {
 }
 
 /**
+ * Populates S.No. (Col A), Delete checkbox (Col J), and Transfer checkbox (Col L)
+ * ONLY for a single newly added row in the GTT Tracker sheet without touching existing rows.
+ *
+ * @param {SpreadsheetApp.Sheet} gttSheet The GTT Tracker sheet.
+ * @param {number} targetRow The 1-indexed row number that was just added.
+ */
+function populateSingleGttRowCheckboxes(gttSheet, targetRow) {
+  if (!gttSheet || targetRow < GTT_CONFIG.DATA_START_ROW) return;
+
+  // Calculate S.No. based on row position (Row 4 -> 1, Row 5 -> 2, etc.)
+  const seqNum = targetRow - GTT_CONFIG.DATA_START_ROW + 1;
+  gttSheet.getRange(targetRow, 1)
+    .setValue(seqNum)
+    .setHorizontalAlignment('center');
+
+  const checkboxValidation = SpreadsheetApp.newDataValidation().requireCheckbox().build();
+
+  // Col J: Delete Checkbox (soft red) for targetRow only
+  gttSheet.getRange(targetRow, GTT_CONFIG.DELETE_CHK_COL)
+    .setNumberFormat('General')
+    .setDataValidation(checkboxValidation)
+    .setValue(false)
+    .setBackground('#FEF2F2')
+    .setHorizontalAlignment('center');
+
+  // Col L: Transfer Checkbox (soft green) for targetRow only
+  gttSheet.getRange(targetRow, GTT_CONFIG.TRANSFER_CHK_COL)
+    .setNumberFormat('General')
+    .setDataValidation(checkboxValidation)
+    .setValue(false)
+    .setBackground('#F0FDF4')
+    .setHorizontalAlignment('center');
+}
+
+/**
  * Refreshes both Delete checkboxes (Col J) and Transfer checkboxes (Col L)
  * in the GTT Tracker sheet for all non-empty rows in Col B.
- * Adds checkboxes for every row where Col B (NSE Code) is non-empty,
- * starting from DATA_START_ROW. Removes checkboxes from rows where Col B is empty.
+ * Only populates checkboxes on newly added rows that do not already have them,
+ * and clears checkboxes on blank rows, using fast batch operations.
  * Also re-numbers sequential S.No. in Col A (1, 2, 3...).
  *
  * @param {SpreadsheetApp.Sheet} gttSheet The GTT Tracker sheet.
@@ -974,47 +1019,76 @@ function refreshGttCheckboxes(gttSheet) {
     .getRange(GTT_CONFIG.DATA_START_ROW, GTT_CONFIG.TICKER_COL, numRows, 1)
     .getValues();
 
-  // Clear existing checkboxes and styles in Col J and Col L for the range
-  gttSheet.getRange(GTT_CONFIG.DATA_START_ROW, GTT_CONFIG.DELETE_CHK_COL, numRows, 1)
-    .clearContent()
-    .clearDataValidations()
-    .setBackground(null);
+  const colJRange = gttSheet.getRange(GTT_CONFIG.DATA_START_ROW, GTT_CONFIG.DELETE_CHK_COL, numRows, 1);
+  const colLRange = gttSheet.getRange(GTT_CONFIG.DATA_START_ROW, GTT_CONFIG.TRANSFER_CHK_COL, numRows, 1);
 
-  gttSheet.getRange(GTT_CONFIG.DATA_START_ROW, GTT_CONFIG.TRANSFER_CHK_COL, numRows, 1)
-    .clearContent()
-    .clearDataValidations()
-    .setBackground(null);
+  const existingJValidations = colJRange.getDataValidations();
+  const existingLValidations = colLRange.getDataValidations();
+  const existingJValues = colJRange.getValues();
+  const existingLValues = colLRange.getValues();
+
+  const checkboxValidation = SpreadsheetApp.newDataValidation().requireCheckbox().build();
 
   let seq = 1;
   const seqValues = [];
+  const newJValidations = [];
+  const newLValidations = [];
+  const newJValues = [];
+  const newLValues = [];
+  const newJBackgrounds = [];
+  const newLBackgrounds = [];
+  let hasValidationOrBgChanges = false;
 
   for (let i = 0; i < numRows; i++) {
-    const row = GTT_CONFIG.DATA_START_ROW + i;
     const ticker = String(tickerValues[i][0]).trim();
+    const hasJChk = existingJValidations[i][0] != null &&
+      existingJValidations[i][0].getCriteriaType() === SpreadsheetApp.DataValidationCriteria.CHECKBOX;
+    const hasLChk = existingLValidations[i][0] != null &&
+      existingLValidations[i][0].getCriteriaType() === SpreadsheetApp.DataValidationCriteria.CHECKBOX;
+
     if (ticker !== '') {
       seqValues.push([seq++]);
-
-      // Col J: Delete Checkbox (soft red)
-      gttSheet.getRange(row, GTT_CONFIG.DELETE_CHK_COL)
-        .setNumberFormat('General')
-        .insertCheckboxes()
-        .uncheck()
-        .setBackground('#FEF2F2')
-        .setHorizontalAlignment('center');
-
-      // Col L: Transfer Checkbox (soft green)
-      gttSheet.getRange(row, GTT_CONFIG.TRANSFER_CHK_COL)
-        .setNumberFormat('General')
-        .insertCheckboxes()
-        .uncheck()
-        .setBackground('#F0FDF4')
-        .setHorizontalAlignment('center');
+      newJValidations.push([ hasJChk ? existingJValidations[i][0] : checkboxValidation ]);
+      newLValidations.push([ hasLChk ? existingLValidations[i][0] : checkboxValidation ]);
+      newJValues.push([ false ]);
+      newLValues.push([ false ]);
+      newJBackgrounds.push(['#FEF2F2']);
+      newLBackgrounds.push(['#F0FDF4']);
+      if (!hasJChk || !hasLChk || existingJValues[i][0] !== false || existingLValues[i][0] !== false) {
+        hasValidationOrBgChanges = true;
+      }
     } else {
       seqValues.push(['']);
+      newJValidations.push([null]);
+      newLValidations.push([null]);
+      newJValues.push(['']);
+      newLValues.push(['']);
+      newJBackgrounds.push([null]);
+      newLBackgrounds.push([null]);
+      if (hasJChk || hasLChk || existingJValues[i][0] !== '' || existingLValues[i][0] !== '') {
+        hasValidationOrBgChanges = true;
+      }
     }
   }
 
-  // Set sequential numbers in Col A (S.No.)
+  // Only update Col J & Col L in batch if any row lacked checkboxes or needed clearing
+  if (hasValidationOrBgChanges) {
+    colJRange
+      .setNumberFormat('General')
+      .setDataValidations(newJValidations)
+      .setValues(newJValues)
+      .setBackgrounds(newJBackgrounds)
+      .setHorizontalAlignment('center');
+
+    colLRange
+      .setNumberFormat('General')
+      .setDataValidations(newLValidations)
+      .setValues(newLValues)
+      .setBackgrounds(newLBackgrounds)
+      .setHorizontalAlignment('center');
+  }
+
+  // Set sequential numbers in Col A (S.No.) in a single batch call
   if (seqValues.length > 0) {
     gttSheet.getRange(GTT_CONFIG.DATA_START_ROW, 1, numRows, 1)
       .setValues(seqValues)
@@ -1031,13 +1105,17 @@ function refreshGttDeleteCheckboxes(gttSheet) {
 
 /**
  * Ensures the Master Delete Checkbox in J1 of the GTT Tracker tab is set up.
- * When checked, this checkbox clears all GTT entries (content of B4:L).
+ * Skips redundant API writes if J1 already has a checkbox validation.
  *
  * @param {SpreadsheetApp.Sheet} gttSheet
  */
 function setupGttMasterDeleteCheckbox(gttSheet) {
   if (!gttSheet) return;
   const j1Cell = gttSheet.getRange(GTT_CONFIG.MASTER_DELETE_ROW, GTT_CONFIG.DELETE_CHK_COL); // J1
+  const existingRule = j1Cell.getDataValidation();
+  if (existingRule && existingRule.getCriteriaType() === SpreadsheetApp.DataValidationCriteria.CHECKBOX) {
+    return;
+  }
   j1Cell.setNumberFormat('General')
     .insertCheckboxes()
     .uncheck()
