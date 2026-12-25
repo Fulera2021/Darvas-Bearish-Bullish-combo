@@ -1,4 +1,4 @@
-﻿/**@OnlyCurrentDoc */
+/**@OnlyCurrentDoc */
 
 /**
  * ============================================================================
@@ -55,7 +55,7 @@ const CONFIG = {
   OUTPUT_NUM_COLS: 8,     // Columns J to Q (8 columns: J, K, L, M, N, O, P, Q)
   FORMULA_ROW: 6,
   LOOKBACK_WEEKS: 20,
-  // Col I (column 9): GTT Select checkbox ΓÇö auto-populated for buy-eligible stocks
+  // Col I (column 9): GTT Select checkbox — auto-populated for buy-eligible stocks
   GTT_SELECT_COL: 9,      // Column I (moved from Column R)
   // NSE Market Friday Holidays (where weekly close shifts to Thursday)
   NSE_FRIDAY_HOLIDAYS: [
@@ -112,20 +112,35 @@ var IDLE_MONEY_SOLD_TAB_NAME = 'Idle Money - Sold';
  * Creates custom menu when Google Sheet is opened.
  */
 function onOpen() {
+  let isMaster = false;
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    isMaster = isMasterScannerSheet(ss);
+    if (trackOrSyncScannerClients(ss, isMaster, { useCache: true }) === false) return;
+  } catch (trackErr) {
+    // Suppress if onOpen permissions are restricted
+  }
+
   const ui = SpreadsheetApp.getUi();
-  ui.createMenu('ΓÜí Darvas Scanner')
-    .addItem('Γû╢ Run Scanner Now', 'runDarvasScanner')
-    .addItem('≡ƒ¢í Force Fallback Scanner', 'runDarvasScannerGoogleFinanceOnly')
+  const menu = ui.createMenu('⚡ Darvas Scanner')
+    .addItem('▶ Run Scanner Now', 'runDarvasScanner')
+    .addItem('🛡 Force Fallback Scanner', 'runDarvasScannerGoogleFinanceOnly')
     .addSeparator()
-    .addItem('ΓÅ░ Setup Auto Weekly Trigger (Saturday 8 AM)', 'setupWeeklyTrigger')
+    .addItem('⏰ Setup Auto Weekly Trigger (Saturday 8 AM)', 'setupWeeklyTrigger')
     .addSeparator()
-    .addItem('≡ƒôï Refresh GTT Tracker Tab', 'setupGttTrackerSheet')
-    .addItem('≡ƒöä Auto-Populate All Checkboxes (All Tabs)', 'refreshAllSheetCheckboxes')
-    .addItem('≡ƒùæ Clear All GTTs (GTT Tracker B4:L)', 'clearAllGttsMenu')
+    .addItem('📋 Refresh GTT Tracker Tab', 'setupGttTrackerSheet')
+    .addItem('🔄 Auto-Populate All Checkboxes (All Tabs)', 'refreshAllSheetCheckboxes')
+    .addItem('🗑 Clear All GTTs (GTT Tracker B4:L)', 'clearAllGttsMenu')
     .addSeparator()
-    .addItem('≡ƒÆ╡ Idle Money: Process Sale', 'manualTriggerIdleMoneySale')
-    .addSeparator()
-    .addItem('Γä╣ About Scanner & Rules', 'showAboutDialog')
+    .addItem('💵 Idle Money: Process Sale', 'manualTriggerIdleMoneySale');
+
+  if (isMaster) {
+    menu.addSeparator()
+      .addItem('👥 Refresh Clients Tab', 'syncClientsTabMenu');
+  }
+
+  menu.addSeparator()
+    .addItem('ℹ About Scanner & Rules', 'showAboutDialog')
     .addToUi();
 
   // Auto-refresh checkboxes across all tabs when spreadsheet is opened
@@ -140,13 +155,23 @@ function onOpen() {
  * Menu wrapper for formatting rules.
  */
 function applyScannerFormattingRulesMenu() {
+  try {
+    if (trackOrSyncScannerClients() === false) return;
+  } catch (e) { }
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const sheet = ss.getSheetByName(CONFIG.SHEET_NAME);
   if (sheet) {
-    applyScannerFormattingRules(sheet);
-
-    // Also refresh top summary KPI cards from existing sheet data
     const lastRow = sheet.getLastRow();
+    const docProps = PropertiesService.getDocumentProperties();
+    if (lastRow >= CONFIG.OUTPUT_START_ROW) {
+      const numRows = lastRow - CONFIG.OUTPUT_START_ROW + 1;
+      formatScannerDataRange(sheet, CONFIG.OUTPUT_START_ROW, numRows);
+      docProps.setProperty('SCANNER_FORMATTED_MAX_ROW', String(lastRow));
+    }
+    applyScannerFormattingRules(sheet);
+    docProps.setProperty('SCANNER_CF_VERSION', 'v1');
+
+    // Also refresh top summary KPI cards from existing sheet data (full visual rebuild)
     let bullishCount = 0;
     let bearishCount = 0;
     if (lastRow >= CONFIG.OUTPUT_START_ROW) {
@@ -156,7 +181,7 @@ function applyScannerFormattingRulesMenu() {
         if (r[0] === 'Bearish Buy Triggered') bearishCount++;
       });
     }
-    updateScannerSummaryHeader(sheet, bullishCount, bearishCount);
+    updateScannerSummaryHeader(sheet, bullishCount, bearishCount, true);
 
     ss.toast('Visual formatting and summary header applied successfully!', 'Formatting', 5);
   }
@@ -171,7 +196,44 @@ function applyScannerFormattingRulesMenu() {
  * 
  * @param {boolean} [forceGoogleFinance=false] Set true to force execution via GoogleFinance backup engine.
  */
+/**
+ * Web App Endpoint: Receives scan requests from external public sheets
+ */
+function doPost(e) {
+  try {
+    const params = JSON.parse(e.postData.contents);
+    const tickers = params.tickers || [];
+    const gttTickers = params.gttTickers || [];
+    const forceGoogleFinance = Boolean(params.forceGoogleFinance);
+
+    if (!tickers || tickers.length === 0) {
+      return ContentService.createTextOutput(JSON.stringify({
+        success: false,
+        error: "No stock tickers found in request payload."
+      })).setMimeType(ContentService.MimeType.JSON);
+    }
+
+    const scanResult = scanTickersCore(tickers, gttTickers, forceGoogleFinance);
+    return ContentService.createTextOutput(JSON.stringify({
+      success: true,
+      data: scanResult
+    })).setMimeType(ContentService.MimeType.JSON);
+
+  } catch (err) {
+    return ContentService.createTextOutput(JSON.stringify({
+      success: false,
+      error: err.toString()
+    })).setMimeType(ContentService.MimeType.JSON);
+  }
+}
+
+/**
+ * Main Scanner Execution Function (Local Master Sheet runner)
+ */
 function runDarvasScanner(forceGoogleFinance = false) {
+  try {
+    if (trackOrSyncScannerClients() === false) return;
+  } catch (e) { }
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const sheet = ss.getSheetByName(CONFIG.SHEET_NAME);
 
@@ -179,8 +241,6 @@ function runDarvasScanner(forceGoogleFinance = false) {
     SpreadsheetApp.getUi().alert(`Error: Sheet tab named '${CONFIG.SHEET_NAME}' was not found. Please create it or verify the name.`);
     return;
   }
-
-  const startTime = new Date().getTime();
 
   // 1. Read input tickers from Column A (Row 7 downwards)
   const lastInputRow = sheet.getLastRow();
@@ -205,12 +265,113 @@ function runDarvasScanner(forceGoogleFinance = false) {
     return;
   }
 
+  // Filter out stocks already present in GTT Tracker
+  const gttSheetForFilter = ss.getSheetByName(GTT_CONFIG.SHEET_NAME);
+  let gttTickers = [];
+  if (gttSheetForFilter) {
+    const gttLastRow = gttSheetForFilter.getLastRow();
+    if (gttLastRow >= GTT_CONFIG.DATA_START_ROW) {
+      gttTickers = gttSheetForFilter
+        .getRange(GTT_CONFIG.DATA_START_ROW, GTT_CONFIG.TICKER_COL, gttLastRow - GTT_CONFIG.DATA_START_ROW + 1, 1)
+        .getValues()
+        .map(r => String(r[0]).trim().toUpperCase())
+        .filter(t => t !== '');
+    }
+  }
+
+  const result = scanTickersCore(rawTickers, gttTickers, forceGoogleFinance, ss.toast.bind(ss));
+  const outputRows = result.outputRows;
+  const processedData = result.processedData;
+  const summary = result.summary;
+
+  // Ensure formulas in Row 6 (diff-only: avoids re-firing GOOGLEFINANCE when unchanged)
+  ensureRow6Formulas(sheet);
+
+  // Clear any old data in J7:Q and I7:I/R7:R from previous runs (bounded to actual lastRow)
+  const numOutputRows = outputRows.length;
+  const numOutputCols = CONFIG.OUTPUT_NUM_COLS;
+  const prevLastRow = sheet.getLastRow();
+  if (prevLastRow >= CONFIG.OUTPUT_START_ROW) {
+    const clearNumRows = prevLastRow - CONFIG.OUTPUT_START_ROW + 1;
+    sheet.getRange(CONFIG.OUTPUT_START_ROW, CONFIG.OUTPUT_START_COL, clearNumRows, numOutputCols).clearContent();
+    sheet.getRange(CONFIG.OUTPUT_START_ROW, CONFIG.GTT_SELECT_COL, clearNumRows, 1).clearContent().clearDataValidations().setBackground(null);
+    sheet.getRange(CONFIG.OUTPUT_START_ROW, 18, clearNumRows, 1).clearContent().clearDataValidations();
+  }
+
+  // Write new values
+  if (numOutputRows > 0) {
+    sheet.getRange(CONFIG.OUTPUT_START_ROW, CONFIG.OUTPUT_START_COL, numOutputRows, numOutputCols).setValues(outputRows);
+
+    // Steady-state RPC reduction: format only newly expanded rows, and apply CF rules once
+    const docProps = PropertiesService.getDocumentProperties();
+    const formattedMaxRow = Number(docProps.getProperty('SCANNER_FORMATTED_MAX_ROW') || 0);
+    const outputEndRow = CONFIG.OUTPUT_START_ROW + numOutputRows - 1;
+    if (formattedMaxRow < CONFIG.OUTPUT_START_ROW) {
+      formatScannerDataRange(sheet, CONFIG.OUTPUT_START_ROW, numOutputRows);
+      docProps.setProperty('SCANNER_FORMATTED_MAX_ROW', String(outputEndRow));
+    } else if (outputEndRow > formattedMaxRow) {
+      formatScannerDataRange(sheet, formattedMaxRow + 1, outputEndRow - formattedMaxRow);
+      docProps.setProperty('SCANNER_FORMATTED_MAX_ROW', String(outputEndRow));
+    }
+
+    if (docProps.getProperty('SCANNER_CF_VERSION') !== 'v1') {
+      applyScannerFormattingRules(sheet);
+      docProps.setProperty('SCANNER_CF_VERSION', 'v1');
+    }
+
+    updateScannerSummaryHeader(sheet, summary.bullishCount, summary.bearishCount, false);
+    populateGttCheckboxes(sheet, CONFIG.OUTPUT_START_ROW, numOutputRows, processedData);
+  } else {
+    updateScannerSummaryHeader(sheet, 0, 0, false);
+  }
+
+  ss.toast(`Scan complete in ${summary.durationSec}s! Found ${summary.bullishCount} Bullish, ${summary.bearishCount} Bearish buys, ${summary.trackingCount} Tracking, and ${summary.runningCount} Bullish Running.`, '⚡ Scan Finished', 8);
+}
+
+/**
+ * Core Scanner Engine: Parallel batch fetching, indicator calculation, and state tracking.
+ * Pure logic decoupled from spreadsheet UI, accessible locally or remotely via doPost.
+ */
+function scanTickersCore(rawTickers, gttTickers = [], forceGoogleFinance = false, toastFn = null) {
+  const startTime = new Date().getTime();
   const processedMap = {};
   const missingTickers = [];
 
+  // Deduplicate input tickers and exclude stocks already in GTT Tracker BEFORE making HTTP calls
+  const gttSet = new Set((gttTickers || []).map(t => String(t).trim().toUpperCase()).filter(t => t !== ''));
+  const seenTickers = new Set();
+  const tickersToFetch = [];
+  for (let i = 0; i < rawTickers.length; i++) {
+    const raw = String(rawTickers[i] || '').trim();
+    if (!raw) continue;
+    const upper = raw.toUpperCase();
+    if (gttSet.has(upper) || seenTickers.has(upper)) continue;
+    seenTickers.add(upper);
+    tickersToFetch.push(raw);
+  }
+
+  if (tickersToFetch.length === 0) {
+    const durationSec = ((new Date().getTime() - startTime) / 1000).toFixed(1);
+    return {
+      outputRows: [],
+      processedData: [],
+      summary: {
+        bullishCount: 0,
+        bearishCount: 0,
+        trackingCount: 0,
+        runningCount: 0,
+        breakdownCount: 0,
+        durationSec: durationSec
+      }
+    };
+  }
+
+  // Compute completed-week Friday boundary once per scan instead of once per ticker
+  const targetCompletedFridayMs = computeTargetCompletedFridayMs();
+
   // Format tickers for Yahoo Finance API / Mirror Engines
   const yfTickerMap = {};
-  rawTickers.forEach(t => {
+  tickersToFetch.forEach(t => {
     yfTickerMap[t] = convertToYfTicker(t);
   });
 
@@ -222,21 +383,26 @@ function runDarvasScanner(forceGoogleFinance = false) {
   const secondaryDomain = isBackupMode ? 'query1.finance.yahoo.com' : 'query2.finance.yahoo.com';
   const engineLabel = isBackupMode ? 'Backup Mirror Engine (Query2)' : 'Yahoo Finance (Query1)';
 
-  // 3. Batch fetch weekly data in parallel using UrlFetchApp.fetchAll in safe chunks
-  // Google Apps Script limits simultaneous UrlFetchApp connections. Chunking into batches of 25
-  // guarantees lightning-fast execution (<4 seconds for 200+ stocks) without exceeding socket pools.
-  const YF_BATCH_SIZE = 25;
-  const totalBatches = Math.ceil(rawTickers.length / YF_BATCH_SIZE);
+  const primaryUserAgent = isBackupMode
+    ? 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15'
+    : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+
+  // 3. Batch fetch weekly data in parallel using UrlFetchApp.fetchAll in safe chunks of 50
+  const YF_BATCH_SIZE = 50;
+  const totalBatches = Math.ceil(tickersToFetch.length / YF_BATCH_SIZE);
+  const retryTickers = [];
 
   for (let b = 0; b < totalBatches; b++) {
     const startIdx = b * YF_BATCH_SIZE;
-    const endIdx = Math.min(startIdx + YF_BATCH_SIZE, rawTickers.length);
-    const batchTickers = rawTickers.slice(startIdx, endIdx);
+    const endIdx = Math.min(startIdx + YF_BATCH_SIZE, tickersToFetch.length);
+    const batchTickers = tickersToFetch.slice(startIdx, endIdx);
 
-    if (totalBatches > 1) {
-      ss.toast(`Analyzing stocks ${startIdx + 1}ΓÇô${endIdx} of ${rawTickers.length} (${engineLabel} Batch ${b + 1}/${totalBatches})...`, 'Darvas Scanner', 10);
-    } else {
-      ss.toast(`Analyzing ${rawTickers.length} stocks via ${engineLabel}...`, 'Darvas Scanner', 10);
+    if (toastFn) {
+      if (totalBatches > 1) {
+        toastFn(`Analyzing stocks ${startIdx + 1}–${endIdx} of ${tickersToFetch.length} (${engineLabel} Batch ${b + 1}/${totalBatches})...`, 'Darvas Scanner', 10);
+      } else {
+        toastFn(`Analyzing ${tickersToFetch.length} stocks via ${engineLabel}...`, 'Darvas Scanner', 10);
+      }
     }
 
     const requests = batchTickers.map(t => {
@@ -244,11 +410,7 @@ function runDarvasScanner(forceGoogleFinance = false) {
       return {
         url: `https://${primaryDomain}/v8/finance/chart/${encodeURIComponent(yfTicker)}?range=2y&interval=1wk`,
         method: 'get',
-        headers: {
-          'User-Agent': isBackupMode
-            ? 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15'
-            : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-        },
+        headers: { 'User-Agent': primaryUserAgent },
         muteHttpExceptions: true
       };
     });
@@ -280,38 +442,55 @@ function runDarvasScanner(forceGoogleFinance = false) {
       }
     }
 
-    // 4. Process each stock's historical bars from this batch
+    // 4. Process each stock's historical bars from this batch; queue misses for parallel retry
     for (let i = 0; i < batchTickers.length; i++) {
       const rawTicker = batchTickers[i];
-      let bars = null;
-      if (responses && responses[i]) {
-        bars = parseYahooFinanceBars(responses[i]);
-      }
-
-      // Resilient single-stock retry if batch response missed this ticker
-      if (!bars) {
-        try {
-          const yfTicker = yfTickerMap[rawTicker];
-          const secUrl = `https://${secondaryDomain}/v8/finance/chart/${encodeURIComponent(yfTicker)}?range=2y&interval=1wk`;
-          const secResp = UrlFetchApp.fetch(secUrl, {
-            headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
-            muteHttpExceptions: true
-          });
-          bars = parseYahooFinanceBars(secResp);
-        } catch (eSec) {
-          // Will fallback to GoogleFinance engine below
-        }
-      }
-
+      const bars = (responses && responses[i]) ? parseYahooFinanceBars(responses[i]) : null;
       if (bars && bars.length >= 25) {
-        const analysis = analyzeStockFromBars(rawTicker, bars);
+        const analysis = analyzeStockFromBars(rawTicker, bars, targetCompletedFridayMs);
         if (analysis) {
           processedMap[rawTicker] = analysis;
         } else {
           missingTickers.push(rawTicker);
         }
       } else {
-        missingTickers.push(rawTicker);
+        retryTickers.push(rawTicker);
+      }
+    }
+  }
+
+  // 4a. Parallel batch retry on secondaryDomain for any tickers missed in the primary pass
+  if (retryTickers.length > 0) {
+    const retryBatches = Math.ceil(retryTickers.length / YF_BATCH_SIZE);
+    for (let b = 0; b < retryBatches; b++) {
+      const startIdx = b * YF_BATCH_SIZE;
+      const endIdx = Math.min(startIdx + YF_BATCH_SIZE, retryTickers.length);
+      const batchRetry = retryTickers.slice(startIdx, endIdx);
+      const secReqs = batchRetry.map(t => ({
+        url: `https://${secondaryDomain}/v8/finance/chart/${encodeURIComponent(yfTickerMap[t])}?range=2y&interval=1wk`,
+        method: 'get',
+        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
+        muteHttpExceptions: true
+      }));
+      let secResps = null;
+      try {
+        secResps = UrlFetchApp.fetchAll(secReqs);
+      } catch (eSecBatch) {
+        secResps = [];
+      }
+      for (let i = 0; i < batchRetry.length; i++) {
+        const rawTicker = batchRetry[i];
+        const bars = (secResps && secResps[i]) ? parseYahooFinanceBars(secResps[i]) : null;
+        if (bars && bars.length >= 25) {
+          const analysis = analyzeStockFromBars(rawTicker, bars, targetCompletedFridayMs);
+          if (analysis) {
+            processedMap[rawTicker] = analysis;
+          } else {
+            missingTickers.push(rawTicker);
+          }
+        } else {
+          missingTickers.push(rawTicker);
+        }
       }
     }
   }
@@ -319,28 +498,27 @@ function runDarvasScanner(forceGoogleFinance = false) {
   // 4b. Secondary Fallback: Fetch missing / failed stocks via GoogleFinance native engine
   const uniqueMissingTickers = Array.from(new Set(missingTickers));
   if (uniqueMissingTickers.length > 0) {
-    const reasonMsg = forceGoogleFinance
-      ? `Fetching ${uniqueMissingTickers.length} stock(s) via GoogleFinance...`
-      : `Yahoo Finance unavailable for ${uniqueMissingTickers.length} stock(s). Using GoogleFinance fallback...`;
-    ss.toast(reasonMsg, 'ΓÜí GoogleFinance Fallback', 10);
     try {
-      const gfBarsMap = fetchBarsFromGoogleFinance(ss, uniqueMissingTickers);
-      uniqueMissingTickers.forEach(ticker => {
-        const bars = gfBarsMap[ticker];
-        if (bars && bars.length >= 25) {
-          const analysis = analyzeStockFromBars(ticker, bars);
-          if (analysis) {
-            processedMap[ticker] = analysis;
+      const ss = SpreadsheetApp.getActiveSpreadsheet();
+      if (ss) {
+        const gfBarsMap = fetchBarsFromGoogleFinance(ss, uniqueMissingTickers);
+        uniqueMissingTickers.forEach(ticker => {
+          const bars = gfBarsMap[ticker];
+          if (bars && bars.length >= 25) {
+            const analysis = analyzeStockFromBars(ticker, bars, targetCompletedFridayMs);
+            if (analysis) {
+              processedMap[ticker] = analysis;
+            }
           }
-        }
-      });
+        });
+      }
     } catch (gfErr) {
       Logger.log('GoogleFinance fallback error: ' + gfErr);
     }
   }
 
-  // Collect final results for all rawTickers
-  let processedData = rawTickers.map(ticker => {
+  // Collect final results for all fetched tickers (already deduplicated and GTT-filtered)
+  let processedData = tickersToFetch.map(ticker => {
     if (processedMap[ticker]) {
       return processedMap[ticker];
     }
@@ -377,38 +555,7 @@ function runDarvasScanner(forceGoogleFinance = false) {
     return a.ticker.localeCompare(b.ticker);
   });
 
-  // 5b. Filter out stocks already present in GTT Tracker (they have been queued for GTT order)
-  const ss2 = SpreadsheetApp.getActiveSpreadsheet();
-  const gttSheetForFilter = ss2.getSheetByName(GTT_CONFIG.SHEET_NAME);
-  if (gttSheetForFilter) {
-    const gttLastRow = gttSheetForFilter.getLastRow();
-    if (gttLastRow >= GTT_CONFIG.DATA_START_ROW) {
-      const gttTickers = gttSheetForFilter
-        .getRange(GTT_CONFIG.DATA_START_ROW, GTT_CONFIG.TICKER_COL, gttLastRow - GTT_CONFIG.DATA_START_ROW + 1, 1)
-        .getValues()
-        .map(r => String(r[0]).trim().toUpperCase())
-        .filter(t => t !== '');
-      if (gttTickers.length > 0) {
-        const gttSet = new Set(gttTickers);
-        processedData = processedData.filter(item => !gttSet.has(String(item.ticker).trim().toUpperCase()));
-      }
-    }
-  }
-
-  // 6. Ensure formulas in Row 6 are set correctly (Col K is Close, so N6 uses K6:K)
-  ensureRow6Formulas(sheet);
-
-  // 7. Prepare batch values to write to sheet (Columns J to Q)
-  // Columns:
-  // Col J: Stock Code
-  // Col K: Status
-  // Col L: Previous Week High  (High of LAST TO LAST WEEK, W_{t-1})
-  // Col M: Last Week's Close   (Friday Close of LAST COMPLETED WEEK, W_t)
-  // Col N: Breakout % (Rise)   [(Close_M - High_L) / High_L]
-  // Col O: Buy Limit Ceiling (+0.5%) -> Handled by O6 Formula: CEILING(M6:M*1.005, 0.05)
-  // Col P: CMP -> Handled by P6 Formula: GOOGLEFINANCE(ticker, "price")
-  // Col Q: 20W Low Breakdown Signal -> Shows '20W Low Breakdown' if 20W low touched in last completed week, else Blank
-
+  // 6. Prepare batch values to write to sheet (Columns J to Q)
   const outputRows = processedData.map(item => {
     return [
       item.ticker,                                                  // Col J: Stock Code
@@ -422,31 +569,6 @@ function runDarvasScanner(forceGoogleFinance = false) {
     ];
   });
 
-  // 8. Write to Sheet (Columns J through Q)
-  const numOutputRows = outputRows.length;
-  const numOutputCols = CONFIG.OUTPUT_NUM_COLS; // 8 columns (J to Q)
-
-  // Clear any old data in J7:Q from previous runs (including old GTT checkboxes in Col I and old Col R)
-  const currentMaxRow = Math.max(sheet.getLastRow(), CONFIG.OUTPUT_START_ROW + numOutputRows + 10);
-  if (currentMaxRow >= CONFIG.OUTPUT_START_ROW) {
-    const clearNumRows = currentMaxRow - CONFIG.OUTPUT_START_ROW + 1;
-    // Clear J:Q (output data)
-    sheet.getRange(CONFIG.OUTPUT_START_ROW, CONFIG.OUTPUT_START_COL, clearNumRows, numOutputCols).clearContent();
-    // Clear I (GTT checkboxes)
-    sheet.getRange(CONFIG.OUTPUT_START_ROW, CONFIG.GTT_SELECT_COL, clearNumRows, 1).clearContent().clearDataValidations().setBackground(null);
-    // Also clear old Col R (old GTT checkboxes if any remained from old layout)
-    sheet.getRange(CONFIG.OUTPUT_START_ROW, 18, clearNumRows, 1).clearContent().clearDataValidations();
-  }
-
-  // Set new values
-  sheet.getRange(CONFIG.OUTPUT_START_ROW, CONFIG.OUTPUT_START_COL, numOutputRows, numOutputCols).setValues(outputRows);
-
-  // 9. Format columns with proper numbers and percentages
-  formatScannerDataRange(sheet, CONFIG.OUTPUT_START_ROW, numOutputRows);
-
-  // 10. Automatically apply conditional formatting rules
-  applyScannerFormattingRules(sheet);
-
   const durationSec = ((new Date().getTime() - startTime) / 1000).toFixed(1);
   const bullishCount = processedData.filter(d => d.sortGroup === 1).length;
   const bearishCount = processedData.filter(d => d.sortGroup === 2).length;
@@ -454,13 +576,18 @@ function runDarvasScanner(forceGoogleFinance = false) {
   const runningCount = processedData.filter(d => d.sortGroup === 4).length;
   const breakdownCount = processedData.filter(d => d.colO_breakdown !== '').length;
 
-  // 11. Populate executive summary KPI cards (Rows 1-2 from Col H onwards)
-  updateScannerSummaryHeader(sheet, bullishCount, bearishCount);
-
-  // 12. Populate GTT Select checkboxes in Col R for buy-eligible stocks
-  populateGttCheckboxes(sheet, CONFIG.OUTPUT_START_ROW, numOutputRows, processedData);
-
-  ss.toast(`Scan complete in ${durationSec}s! Found ${bullishCount} Bullish, ${bearishCount} Bearish buys, ${trackingCount} Tracking, and ${runningCount} Bullish Running.`, 'ΓÜí Scan Finished', 8);
+  return {
+    outputRows: outputRows,
+    processedData: processedData,
+    summary: {
+      bullishCount: bullishCount,
+      bearishCount: bearishCount,
+      trackingCount: trackingCount,
+      runningCount: runningCount,
+      breakdownCount: breakdownCount,
+      durationSec: durationSec
+    }
+  };
 }
 
 // ============================================================================
@@ -468,7 +595,7 @@ function runDarvasScanner(forceGoogleFinance = false) {
 // ============================================================================
 
 /**
- * onEdit simple trigger ΓÇö fires automatically when any cell in the spreadsheet
+ * onEdit simple trigger — fires automatically when any cell in the spreadsheet
  * is edited by the user.
  *
  * When a checkbox in Col R (GTT Select) on the Scanner tab is checked:
@@ -480,16 +607,38 @@ function runDarvasScanner(forceGoogleFinance = false) {
  * @param {GoogleAppsScript.Events.SheetsOnEdit} e The onEdit event object.
  */
 function onEdit(e) {
+  let cachedSs = null;
+  try {
+    if (e && e.range) {
+      const editSheet = e.range.getSheet();
+      const editSheetName = editSheet.getName();
+      cachedSs = editSheet.getParent();
+      if ((editSheetName === CLIENTS_TAB_NAME || editSheetName === 'clients') && isMasterScannerSheet(cachedSs)) {
+        handleMasterClientsTabEdit(e);
+        return;
+      }
+      // Fast-exit for tabs/edits that have no automation triggers (avoids unnecessary RPCs)
+      const isHandledTab = (
+        editSheetName === IDLE_MONEY_HOLDINGS_TAB_NAME ||
+        editSheetName === CONFIG.SHEET_NAME ||
+        editSheetName === GTT_CONFIG.SHEET_NAME ||
+        editSheetName === HOLDINGS_CONFIG.SHEET_NAME
+      );
+      if (!isHandledTab) return;
+    }
+    if (trackOrSyncScannerClients(cachedSs, undefined, { useCache: true }) === false) return;
+  } catch (errTrack) { }
   try {
     const range = e.range;
     const sheet = range.getSheet();
     const sheetName = sheet.getName();
     const editedRow = range.getRow();
     const editedCol = range.getColumn();
-    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const editedEndCol = editedCol + range.getNumColumns() - 1;
+    const ss = cachedSs || sheet.getParent();
 
     // -----------------------------------------------------------------------
-    // BRANCH 0: Idle Money - Holdings tab ΓÇö Checkbox trigger & sale processing
+    // BRANCH 0: Idle Money - Holdings tab — Checkbox trigger & sale processing
     // -----------------------------------------------------------------------
     if (sheetName === IDLE_MONEY_HOLDINGS_TAB_NAME) {
       handleIdleMoneyHoldingsEdit(e);
@@ -497,17 +646,18 @@ function onEdit(e) {
     }
 
     // -----------------------------------------------------------------------
-    // BRANCH A: Scanner tab ΓÇö Col I (GTT Select) checkbox checked
+    // BRANCH A: Scanner tab — Col I (GTT Select) checkbox checked
     // -----------------------------------------------------------------------
     if (sheetName === CONFIG.SHEET_NAME &&
       editedCol === CONFIG.GTT_SELECT_COL &&
       editedRow >= CONFIG.OUTPUT_START_ROW &&
       e.value === 'TRUE') {
 
-      // Read stock code (Col J = col 10), GTT price (Col O = col 15), and Status (Col K = col 11)
-      const ticker = sheet.getRange(editedRow, 10).getValue();
-      const gttPrice = sheet.getRange(editedRow, 15).getValue();
-      const rawSignal = sheet.getRange(editedRow, 11).getValue(); // Col K: Status
+      // Read Stock Code (Col J), Status (Col K), and GTT Price (Col O) in a single batch read (Cols J to O = 6 cols)
+      const rowData = sheet.getRange(editedRow, 10, 1, 6).getValues()[0];
+      const ticker = rowData[0];      // Col J (idx 0)
+      const rawSignal = rowData[1];   // Col K (idx 1)
+      const gttPrice = rowData[5];    // Col O (idx 5)
 
       if (!ticker || ticker === '') return; // Safety: skip empty row
 
@@ -528,19 +678,19 @@ function onEdit(e) {
       const numGttPrice = (gttPrice !== '' && gttPrice !== null && !isNaN(gttPrice)) ? Number(gttPrice) : (gttPrice || '');
       gttSheet.getRange(nextRow, GTT_CONFIG.TICKER_COL, 1, 3).setValues([[ticker, numGttPrice, signalShort]]);
 
-      // Add checkboxes (Col J & Col L) for this new row
-      refreshGttCheckboxes(gttSheet);
+      // Populate S.No. (Col A) and checkboxes (Col J & Col L) ONLY for this newly added row
+      populateSingleGttRowCheckboxes(gttSheet, nextRow);
 
       // Clear the stock's row from Scanner (Cols J:Q and Col I only, leave Col A-H untouched)
       sheet.getRange(editedRow, CONFIG.OUTPUT_START_COL, 1, CONFIG.OUTPUT_NUM_COLS).clearContent();
       sheet.getRange(editedRow, CONFIG.GTT_SELECT_COL).clearContent().clearDataValidations().setBackground(null);
 
-      ss.toast(`Γ£à ${ticker} ΓåÆ GTT Tracker (row ${nextRow}), GTT price Γé╣${gttPrice}.`, 'GTT Order Queued', 5);
+      ss.toast(`✅ ${ticker} → GTT Tracker (row ${nextRow}), GTT price ₹${gttPrice}.`, 'GTT Order Queued', 5);
       return;
     }
 
     // -----------------------------------------------------------------------
-    // BRANCH B0: GTT Tracker tab ΓÇö Master Delete Checkbox in J1 checked
+    // BRANCH B0: GTT Tracker tab — Master Delete Checkbox in J1 checked
     // -----------------------------------------------------------------------
     if (sheetName === GTT_CONFIG.SHEET_NAME &&
       editedRow === GTT_CONFIG.MASTER_DELETE_ROW &&
@@ -556,7 +706,7 @@ function onEdit(e) {
     }
 
     // -----------------------------------------------------------------------
-    // BRANCH B: GTT Tracker tab ΓÇö Col J (Delete single row) checkbox checked
+    // BRANCH B: GTT Tracker tab — Col J (Delete single row) checkbox checked
     // -----------------------------------------------------------------------
     if (sheetName === GTT_CONFIG.SHEET_NAME &&
       editedCol === GTT_CONFIG.DELETE_CHK_COL &&
@@ -571,22 +721,24 @@ function onEdit(e) {
       // Refresh checkboxes for remaining data rows
       refreshGttCheckboxes(sheet);
 
-      ss.toast(`≡ƒùæ ${ticker} removed from GTT Tracker.`, 'GTT Removed', 4);
+      ss.toast(`🗑 ${ticker} removed from GTT Tracker.`, 'GTT Removed', 4);
       return;
     }
 
     // -----------------------------------------------------------------------
-    // BRANCH C: GTT Tracker tab ΓÇö Col L (Transfer to Current Holdings) checked
+    // BRANCH C: GTT Tracker tab — Col L (Transfer to Current Holdings) checked
     // -----------------------------------------------------------------------
     if (sheetName === GTT_CONFIG.SHEET_NAME &&
       editedCol === GTT_CONFIG.TRANSFER_CHK_COL &&
       editedRow >= GTT_CONFIG.DATA_START_ROW &&
       e.value === 'TRUE') {
 
-      const ticker = String(sheet.getRange(editedRow, GTT_CONFIG.TICKER_COL).getValue()).trim();
-      const buyPrice = sheet.getRange(editedRow, GTT_CONFIG.GTT_PRICE_COL).getValue(); // Col C
-      const signalType = sheet.getRange(editedRow, GTT_CONFIG.SIGNAL_TYPE_COL).getValue(); // Col D
-      const quantity = sheet.getRange(editedRow, GTT_CONFIG.BUY_QTY_COL).getValue(); // Col E
+      // Single batch read for Cols B:E (Stock Code, GTT Price, Signal Type, Buy Qty)
+      const transferRow = sheet.getRange(editedRow, GTT_CONFIG.TICKER_COL, 1, 4).getValues()[0];
+      const ticker = String(transferRow[0]).trim();
+      const buyPrice = transferRow[1];    // Col C
+      const signalType = transferRow[2];  // Col D
+      const quantity = transferRow[3];    // Col E
 
       if (!ticker || ticker === '') {
         sheet.getRange(editedRow, editedCol).setValue(false);
@@ -608,13 +760,13 @@ function onEdit(e) {
       if (destLastRow > 0) {
         const colBValues = destSheet.getRange(1, 2, destLastRow, 1).getValues();
         const targetClean = ticker.toUpperCase();
-        const targetNormalized = targetClean.replace(/^(NSE:|BSE:)/, '').replace(/\.(NS|BO)$/, '');
+        const targetNormalized = targetClean.replace(/^(NSE:|BSE:|BOM:|NASDAQ:|NYSE:|LON:|TSE:|ETR:)/i, '').replace(/\.(NS|BO|L|TO|DE)$/i, '');
 
         for (let r = 0; r < destLastRow; r++) {
           const val = String(colBValues[r][0]).trim().toUpperCase();
           if (val !== '') {
             lastDataRow = r + 1; // 1-indexed row of non-empty Col B
-            const valNorm = val.replace(/^(NSE:|BSE:)/, '').replace(/\.(NS|BO)$/, '');
+            const valNorm = val.replace(/^(NSE:|BSE:|BOM:|NASDAQ:|NYSE:|LON:|TSE:|ETR:)/i, '').replace(/\.(NS|BO|L|TO|DE)$/i, '');
             if (val === targetClean || valNorm === targetNormalized) {
               lastMatchingRow = r + 1; // 1-indexed row of last occurrence
             }
@@ -637,7 +789,7 @@ function onEdit(e) {
         }
       }
 
-      // Format values to insert:
+      // Format values to insert in a single batched setValues (0 intermediate flush):
       // Col A: Today's date (Pure Date, zero time component)
       // Col B: Stock code
       // Col C: Buy Price (from Col C of source)
@@ -646,53 +798,43 @@ function onEdit(e) {
       const ssTimeZone = ss.getSpreadsheetTimeZone() || 'Asia/Kolkata';
       const now = new Date();
       const year = Number(Utilities.formatDate(now, ssTimeZone, 'yyyy'));
-      const month = Number(Utilities.formatDate(now, ssTimeZone, 'MM'));
+      const month = Number(Utilities.formatDate(now, ssTimeZone, 'MM')) - 1;
       const day = Number(Utilities.formatDate(now, ssTimeZone, 'dd'));
+      const cleanDate = new Date(year, month, day);
 
-      // Insert clean date without time
-      const dateCell = destSheet.getRange(targetRow, 1);
-      dateCell.setFormula(`=DATE(${year},${month},${day})`);
-      SpreadsheetApp.flush();
-      dateCell.setValue(dateCell.getValue()).setNumberFormat('dd-mmm-yy').setHorizontalAlignment('right');
+      const numBuyPrice = (buyPrice !== '' && !isNaN(buyPrice)) ? Number(buyPrice) : (buyPrice || '');
+      const numQty = (quantity !== '' && !isNaN(quantity)) ? Number(quantity) : (quantity || '');
 
-      const numBuyPrice = (buyPrice !== '' && !isNaN(buyPrice)) ? Number(buyPrice) : buyPrice;
-      const numQty = (quantity !== '' && !isNaN(quantity)) ? Number(quantity) : quantity;
-
-      destSheet.getRange(targetRow, 2).setValue(ticker).setHorizontalAlignment('left');
-      if (numBuyPrice !== '' && numBuyPrice !== null) {
-        destSheet.getRange(targetRow, 3).setValue(numBuyPrice).setNumberFormat('#,##0.00').setHorizontalAlignment('right');
-      }
-      if (numQty !== '' && numQty !== null) {
-        destSheet.getRange(targetRow, 4).setValue(numQty).setNumberFormat('#,##0').setHorizontalAlignment('right');
-      }
-      destSheet.getRange(targetRow, 5).setValue(signalType).setHorizontalAlignment('right');
-
-      // Clear any inherited cell background color from row above in destSheet
-      // destSheet.getRange(targetRow, 1, 1, 5).setBackground(null);
+      const destRowRange = destSheet.getRange(targetRow, 1, 1, 5);
+      destRowRange
+        .setValues([[cleanDate, ticker, numBuyPrice, numQty, signalType]])
+        .setNumberFormats([['dd-mmm-yy', '@', '#,##0.00', '#,##0', '@']])
+        .setHorizontalAlignments([['right', 'left', 'right', 'right', 'right']]);
 
       // Rule 3: After transfer is done, delete its row from source tab
       sheet.deleteRow(editedRow);
 
-      // Refresh checkboxes for remaining rows
+      // Refresh checkboxes for remaining rows in GTT Tracker and destination Current Holdings
       refreshGttCheckboxes(sheet);
+      refreshCurrentHoldingsCheckboxes(destSheet);
 
-      ss.toast(`Γ£à Transferred ${ticker} (Qty: ${numQty}, Γé╣${numBuyPrice}) to '${GTT_CONFIG.DEST_SHEET_NAME}' (Row ${targetRow}).`, 'Stock Transferred', 5);
+      ss.toast(`✅ Transferred ${ticker} (Qty: ${numQty}, ₹${numBuyPrice}) to '${GTT_CONFIG.DEST_SHEET_NAME}' (Row ${targetRow}).`, 'Stock Transferred', 5);
       return;
     }
 
     // -----------------------------------------------------------------------
-    // BRANCH D: GTT Tracker tab ΓÇö any data edit auto-refreshes checkboxes
+    // BRANCH D: GTT Tracker tab — refresh checkboxes only when Col B changes
     // -----------------------------------------------------------------------
     if (sheetName === GTT_CONFIG.SHEET_NAME &&
       editedRow >= GTT_CONFIG.DATA_START_ROW &&
-      editedCol !== GTT_CONFIG.DELETE_CHK_COL &&
-      editedCol !== GTT_CONFIG.TRANSFER_CHK_COL) {
+      editedCol <= GTT_CONFIG.TICKER_COL &&
+      editedEndCol >= GTT_CONFIG.TICKER_COL) {
       refreshGttCheckboxes(sheet);
       return;
     }
 
     // -----------------------------------------------------------------------
-    // BRANCH E: Current Holdings tab ΓÇö Col P (Move to Sold tab) checked
+    // BRANCH E: Current Holdings tab — Col P (Move to Sold tab) checked
     // -----------------------------------------------------------------------
     if (sheetName === HOLDINGS_CONFIG.SHEET_NAME &&
       editedCol === HOLDINGS_CONFIG.MOVE_CHK_COL &&
@@ -724,26 +866,28 @@ function onEdit(e) {
       // 5. Refresh checkboxes for remaining rows in Current Holdings
       refreshCurrentHoldingsCheckboxes(sheet);
 
-      ss.toast(`Γ£à Moved ${ticker || 'row'} to '${HOLDINGS_CONFIG.SOLD_SHEET_NAME}' tab (Row ${nextSoldRow}).`, 'Moved to Sold', 4);
+      ss.toast(`✅ Moved ${ticker || 'row'} to '${HOLDINGS_CONFIG.SOLD_SHEET_NAME}' tab (Row ${nextSoldRow}).`, 'Moved to Sold', 4);
       return;
     }
 
     // -----------------------------------------------------------------------
-    // BRANCH F: Current Holdings tab ΓÇö any data edit auto-refreshes checkboxes
+    // BRANCH F: Current Holdings tab — refresh checkboxes only when Col I (Sell Date) changes
     // -----------------------------------------------------------------------
     if (sheetName === HOLDINGS_CONFIG.SHEET_NAME &&
       editedRow >= HOLDINGS_CONFIG.DATA_START_ROW &&
-      editedCol !== HOLDINGS_CONFIG.MOVE_CHK_COL) {
+      editedCol <= HOLDINGS_CONFIG.SELL_DATE_COL &&
+      editedEndCol >= HOLDINGS_CONFIG.SELL_DATE_COL) {
       refreshCurrentHoldingsCheckboxes(sheet);
       return;
     }
 
     // -----------------------------------------------------------------------
-    // BRANCH G: Scanner tab ΓÇö any data edit auto-refreshes checkboxes
+    // BRANCH G: Scanner tab — refresh checkboxes only when Col K (Status) changes
     // -----------------------------------------------------------------------
     if (sheetName === CONFIG.SHEET_NAME &&
       editedRow >= CONFIG.OUTPUT_START_ROW &&
-      editedCol !== CONFIG.GTT_SELECT_COL) {
+      editedCol <= 11 &&
+      editedEndCol >= 11) {
       refreshScannerGttCheckboxes(sheet);
       return;
     }
@@ -780,22 +924,31 @@ function populateGttCheckboxes(sheet, startRow, numRows, processedData) {
     .requireCheckbox()
     .build();
 
+  const validations = [];
+  const values = [];
+  const backgrounds = [];
+
   for (let i = 0; i < numRows; i++) {
-    const row = startRow + i;
     const item = processedData[i];
     const isBuyEligible = (item.sortGroup === 1 || item.sortGroup === 2); // Bullish or Bearish Triggered
 
-    const cell = sheet.getRange(row, CONFIG.GTT_SELECT_COL);
     if (isBuyEligible) {
-      cell
-        .setDataValidation(checkboxValidation)
-        .setValue(false)
-        .setBackground('#FEFCE8')   // Soft yellow
-        .setHorizontalAlignment('center');
+      validations.push([checkboxValidation]);
+      values.push([false]);
+      backgrounds.push(['#FEFCE8']); // Soft yellow
     } else {
-      cell.clearContent().clearDataValidations().setBackground(null);
+      validations.push([null]);
+      values.push(['']);
+      backgrounds.push([null]);
     }
   }
+
+  const colIRange = sheet.getRange(startRow, CONFIG.GTT_SELECT_COL, numRows, 1);
+  colIRange
+    .setDataValidations(validations)
+    .setValues(values)
+    .setBackgrounds(backgrounds)
+    .setHorizontalAlignment('center');
 }
 
 /**
@@ -809,6 +962,9 @@ function populateGttCheckboxes(sheet, startRow, numRows, processedData) {
  * @returns {SpreadsheetApp.Sheet} The GTT Tracker sheet.
  */
 function setupGttTrackerSheet() {
+  try {
+    if (trackOrSyncScannerClients() === false) return null;
+  } catch (e) { }
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   let gttSheet = ss.getSheetByName(GTT_CONFIG.SHEET_NAME);
   const isNew = !gttSheet;
@@ -828,12 +984,12 @@ function setupGttTrackerSheet() {
       .setVerticalAlignment('middle');
   }
 
-  // --- Formulas in Row 3 (E3:I3) ΓÇö always (re)set so they stay current ---
+  // --- Formulas in Row 3 (E3:I3) — always (re)set so they stay current ---
   // E3: Qty you can buy based on budget in Current Holdings D3
   gttSheet.getRange('E3').setFormula(
     "=ARRAYFORMULA(IF(C3:C=\"\",,FLOOR('Current Holdings'!$E$3/C3:C,1)))"
   );
-  // F3: Total cost = GTT Price ├ù Qty
+  // F3: Total cost = GTT Price × Qty
   gttSheet.getRange('F3').setFormula(
     "=ARRAYFORMULA(IF(C3:C=\"\",,C3:C*E3:E))"
   );
@@ -841,9 +997,9 @@ function setupGttTrackerSheet() {
   gttSheet.getRange('G3').setFormula(
     "=ARRAYFORMULA(IF(B3:B=\"\",,IF(COUNTIF('Current Holdings'!B8:B,B3:B)>0,\"Yes\",)))"
   );
-  // H3: Live CMP via GOOGLEFINANCE
+  // H3: Live CMP via GOOGLEFINANCE (blank-guarded so empty rows don't fire calls)
   gttSheet.getRange('H3').setFormula(
-    "=IFERROR(map(B3:B,lambda(ticker,GOOGLEFINANCE(ticker,\"price\"))))"
+    "=IFERROR(MAP(B3:B,LAMBDA(ticker,IF(ticker=\"\",,GOOGLEFINANCE(ticker,\"price\")))))"
   );
   // I3: GTT Price / CMP - 1  (how far CMP is from the GTT trigger)
   gttSheet.getRange('I3').setFormula(
@@ -860,19 +1016,19 @@ function setupGttTrackerSheet() {
     // Only show the 'created' message for brand-new tabs
     try {
       SpreadsheetApp.getUi().alert(
-        'Γ£à GTT Tracker tab created!\n\n' +
-        'Stocks appear here when you check the Γÿæ GTT Select checkbox (Col I) in the Scanner tab.\n\n' +
-        'ΓÇó Col B: NSE Code\nΓÇó Col C: GTT Price\nΓÇó Col D: Signal Type\n' +
-        'ΓÇó Col E: Qty (budget ├╖ GTT price)\nΓÇó Col F: Total cost\n' +
-        'ΓÇó Col G: In Holdings?\nΓÇó Col H: CMP\nΓÇó Col I: GTT vs CMP %\n' +
-        'ΓÇó Cell J1: Γÿæ Check to DELETE ALL GTTs (clear B4:L)\n' +
-        'ΓÇó Col J: Γÿæ Check to DELETE single row\n' +
-        'ΓÇó Col L: Γÿæ Check to TRANSFER stock to Current Holdings'
+        '✅ GTT Tracker tab created!\n\n' +
+        'Stocks appear here when you check the ☑ GTT Select checkbox (Col I) in the Scanner tab.\n\n' +
+        '• Col B: NSE Code\n• Col C: GTT Price\n• Col D: Signal Type\n' +
+        '• Col E: Qty (budget ÷ GTT price)\n• Col F: Total cost\n' +
+        '• Col G: In Holdings?\n• Col H: CMP\n• Col I: GTT vs CMP %\n' +
+        '• Cell J1: ☑ Check to DELETE ALL GTTs (clear B4:L)\n' +
+        '• Col J: ☑ Check to DELETE single row\n' +
+        '• Col L: ☑ Check to TRANSFER stock to Current Holdings'
       );
     } catch (uiErr) { /* suppress if called from trigger */ }
   } else {
     try {
-      SpreadsheetApp.getUi().alert('Γ£à GTT Tracker formulas refreshed in E3:I3, Master Delete checkbox set in J1, and row checkboxes updated in Col J & Col L.');
+      SpreadsheetApp.getUi().alert('✅ GTT Tracker formulas refreshed in E3:I3, Master Delete checkbox set in J1, and row checkboxes updated in Col J & Col L.');
     } catch (uiErr) { /* suppress if called from trigger */ }
   }
 
@@ -880,10 +1036,45 @@ function setupGttTrackerSheet() {
 }
 
 /**
+ * Populates S.No. (Col A), Delete checkbox (Col J), and Transfer checkbox (Col L)
+ * ONLY for a single newly added row in the GTT Tracker sheet without touching existing rows.
+ *
+ * @param {SpreadsheetApp.Sheet} gttSheet The GTT Tracker sheet.
+ * @param {number} targetRow The 1-indexed row number that was just added.
+ */
+function populateSingleGttRowCheckboxes(gttSheet, targetRow) {
+  if (!gttSheet || targetRow < GTT_CONFIG.DATA_START_ROW) return;
+
+  // Calculate S.No. based on row position (Row 4 -> 1, Row 5 -> 2, etc.)
+  const seqNum = targetRow - GTT_CONFIG.DATA_START_ROW + 1;
+  gttSheet.getRange(targetRow, 1)
+    .setValue(seqNum)
+    .setHorizontalAlignment('center');
+
+  const checkboxValidation = SpreadsheetApp.newDataValidation().requireCheckbox().build();
+
+  // Col J: Delete Checkbox (soft red) for targetRow only
+  gttSheet.getRange(targetRow, GTT_CONFIG.DELETE_CHK_COL)
+    .setNumberFormat('General')
+    .setDataValidation(checkboxValidation)
+    .setValue(false)
+    .setBackground('#FEF2F2')
+    .setHorizontalAlignment('center');
+
+  // Col L: Transfer Checkbox (soft green) for targetRow only
+  gttSheet.getRange(targetRow, GTT_CONFIG.TRANSFER_CHK_COL)
+    .setNumberFormat('General')
+    .setDataValidation(checkboxValidation)
+    .setValue(false)
+    .setBackground('#F0FDF4')
+    .setHorizontalAlignment('center');
+}
+
+/**
  * Refreshes both Delete checkboxes (Col J) and Transfer checkboxes (Col L)
  * in the GTT Tracker sheet for all non-empty rows in Col B.
- * Adds checkboxes for every row where Col B (NSE Code) is non-empty,
- * starting from DATA_START_ROW. Removes checkboxes from rows where Col B is empty.
+ * Only populates checkboxes on newly added rows that do not already have them,
+ * and clears checkboxes on blank rows, using fast batch operations.
  * Also re-numbers sequential S.No. in Col A (1, 2, 3...).
  *
  * @param {SpreadsheetApp.Sheet} gttSheet The GTT Tracker sheet.
@@ -902,49 +1093,88 @@ function refreshGttCheckboxes(gttSheet) {
     .getRange(GTT_CONFIG.DATA_START_ROW, GTT_CONFIG.TICKER_COL, numRows, 1)
     .getValues();
 
-  const checkboxRule = SpreadsheetApp.newDataValidation().requireCheckbox().build();
+  const colJRange = gttSheet.getRange(GTT_CONFIG.DATA_START_ROW, GTT_CONFIG.DELETE_CHK_COL, numRows, 1);
+  const colLRange = gttSheet.getRange(GTT_CONFIG.DATA_START_ROW, GTT_CONFIG.TRANSFER_CHK_COL, numRows, 1);
 
-  // Clear existing checkboxes and styles in Col J and Col L for the range
-  gttSheet.getRange(GTT_CONFIG.DATA_START_ROW, GTT_CONFIG.DELETE_CHK_COL, numRows, 1)
-    .clearContent()
-    .clearDataValidations()
-    .setBackground(null);
+  const existingJValidations = colJRange.getDataValidations();
+  const existingLValidations = colLRange.getDataValidations();
+  const existingJValues = colJRange.getValues();
+  const existingLValues = colLRange.getValues();
 
-  gttSheet.getRange(GTT_CONFIG.DATA_START_ROW, GTT_CONFIG.TRANSFER_CHK_COL, numRows, 1)
-    .clearContent()
-    .clearDataValidations()
-    .setBackground(null);
+  const checkboxValidation = SpreadsheetApp.newDataValidation().requireCheckbox().build();
 
   let seq = 1;
   const seqValues = [];
+  const newJValidations = [];
+  const newLValidations = [];
+  const newJValues = [];
+  const newLValues = [];
+  const newJBackgrounds = [];
+  const newLBackgrounds = [];
+  let hasValidationOrBgChanges = false;
 
   for (let i = 0; i < numRows; i++) {
-    const row = GTT_CONFIG.DATA_START_ROW + i;
     const ticker = String(tickerValues[i][0]).trim();
+    const hasJChk = existingJValidations[i][0] != null &&
+      existingJValidations[i][0].getCriteriaType() === SpreadsheetApp.DataValidationCriteria.CHECKBOX;
+    const hasLChk = existingLValidations[i][0] != null &&
+      existingLValidations[i][0].getCriteriaType() === SpreadsheetApp.DataValidationCriteria.CHECKBOX;
+
     if (ticker !== '') {
       seqValues.push([seq++]);
-
-      // Col J: Delete Checkbox (soft red)
-      gttSheet.getRange(row, GTT_CONFIG.DELETE_CHK_COL)
-        .setDataValidation(checkboxRule)
-        .setValue(false)
-        .setBackground('#FEF2F2')
-        .setHorizontalAlignment('center');
-
-      // Col L: Transfer Checkbox (soft green)
-      gttSheet.getRange(row, GTT_CONFIG.TRANSFER_CHK_COL)
-        .setDataValidation(checkboxRule)
-        .setValue(false)
-        .setBackground('#F0FDF4')
-        .setHorizontalAlignment('center');
+      newJValidations.push([ hasJChk ? existingJValidations[i][0] : checkboxValidation ]);
+      newLValidations.push([ hasLChk ? existingLValidations[i][0] : checkboxValidation ]);
+      newJValues.push([ false ]);
+      newLValues.push([ false ]);
+      newJBackgrounds.push(['#FEF2F2']);
+      newLBackgrounds.push(['#F0FDF4']);
+      if (!hasJChk || !hasLChk || existingJValues[i][0] !== false || existingLValues[i][0] !== false) {
+        hasValidationOrBgChanges = true;
+      }
     } else {
       seqValues.push(['']);
+      newJValidations.push([null]);
+      newLValidations.push([null]);
+      newJValues.push(['']);
+      newLValues.push(['']);
+      newJBackgrounds.push([null]);
+      newLBackgrounds.push([null]);
+      if (hasJChk || hasLChk || existingJValues[i][0] !== '' || existingLValues[i][0] !== '') {
+        hasValidationOrBgChanges = true;
+      }
     }
   }
 
-  // Set sequential numbers in Col A (S.No.)
-  if (seqValues.length > 0) {
-    gttSheet.getRange(GTT_CONFIG.DATA_START_ROW, 1, numRows, 1)
+  // Only update Col J & Col L in batch if any row lacked checkboxes or needed clearing
+  if (hasValidationOrBgChanges) {
+    colJRange
+      .setNumberFormat('General')
+      .setDataValidations(newJValidations)
+      .setValues(newJValues)
+      .setBackgrounds(newJBackgrounds)
+      .setHorizontalAlignment('center');
+
+    colLRange
+      .setNumberFormat('General')
+      .setDataValidations(newLValidations)
+      .setValues(newLValues)
+      .setBackgrounds(newLBackgrounds)
+      .setHorizontalAlignment('center');
+  }
+
+  const colARange = gttSheet.getRange(GTT_CONFIG.DATA_START_ROW, 1, numRows, 1);
+  const existingSeqValues = colARange.getValues();
+  let seqHasChanges = false;
+  for (let i = 0; i < numRows; i++) {
+    if (existingSeqValues[i][0] !== seqValues[i][0]) {
+      seqHasChanges = true;
+      break;
+    }
+  }
+
+  // Only update Col A (S.No.) when sequential numbers actually changed
+  if (seqHasChanges) {
+    colARange
       .setValues(seqValues)
       .setHorizontalAlignment('center');
   }
@@ -959,22 +1189,23 @@ function refreshGttDeleteCheckboxes(gttSheet) {
 
 /**
  * Ensures the Master Delete Checkbox in J1 of the GTT Tracker tab is set up.
- * When checked, this checkbox clears all GTT entries (content of B4:L).
+ * Skips redundant API writes if J1 already has a checkbox validation.
  *
  * @param {SpreadsheetApp.Sheet} gttSheet
  */
 function setupGttMasterDeleteCheckbox(gttSheet) {
   if (!gttSheet) return;
   const j1Cell = gttSheet.getRange(GTT_CONFIG.MASTER_DELETE_ROW, GTT_CONFIG.DELETE_CHK_COL); // J1
-  const rule = SpreadsheetApp.newDataValidation().requireCheckbox().build();
-  j1Cell.setDataValidation(rule);
-  const val = j1Cell.getValue();
-  if (val !== true && val !== false) {
-    j1Cell.setValue(false);
+  const existingRule = j1Cell.getDataValidation();
+  if (existingRule && existingRule.getCriteriaType() === SpreadsheetApp.DataValidationCriteria.CHECKBOX) {
+    return;
   }
-  j1Cell.setHorizontalAlignment('center')
+  j1Cell.setNumberFormat('General')
+    .insertCheckboxes()
+    .uncheck()
+    .setHorizontalAlignment('center')
     .setVerticalAlignment('middle')
-    .setNote('Γÿæ Check to delete all GTTs in sheet (clear content of B4:L)');
+    .setNote('☑ Check to delete all GTTs in sheet (clear content of B4:L)');
 }
 
 /**
@@ -1017,13 +1248,16 @@ function clearAllGtts(gttSheet) {
   j1Cell.setValue(false);
   SpreadsheetApp.flush();
 
-  ss.toast('≡ƒùæ All GTTs deleted (B4:L content cleared).', 'GTT Tracker Cleared', 4);
+  ss.toast('🗑 All GTTs deleted (B4:L content cleared).', 'GTT Tracker Cleared', 4);
 }
 
 /**
  * Menu wrapper to clear all GTTs in GTT Tracker (B4:L).
  */
 function clearAllGttsMenu() {
+  try {
+    if (trackOrSyncScannerClients() === false) return;
+  } catch (e) { }
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const gttSheet = ss.getSheetByName(GTT_CONFIG.SHEET_NAME);
   if (!gttSheet) {
@@ -1046,30 +1280,35 @@ function clearAllGttsMenu() {
  */
 function getFirstEmptyRowInGttTab(gttSheet) {
   const startRow = GTT_CONFIG.DATA_START_ROW; // Row 4
-  const maxRows = gttSheet.getMaxRows();
-  if (maxRows < startRow) {
-    gttSheet.insertRowsAfter(maxRows, startRow - maxRows + 10);
+  const lastRow = gttSheet.getLastRow();
+  if (lastRow < startRow) {
+    if (gttSheet.getMaxRows() < startRow) {
+      gttSheet.insertRowsAfter(gttSheet.getMaxRows(), startRow - gttSheet.getMaxRows() + 10);
+    }
+    return startRow;
   }
 
-  const numToCheck = gttSheet.getMaxRows() - startRow + 1;
+  const numToCheck = lastRow - startRow + 1;
   const values = gttSheet.getRange(startRow, GTT_CONFIG.TICKER_COL, numToCheck, 1).getValues();
 
   for (let i = 0; i < values.length; i++) {
     const colB = values[i][0];
-    const isColBBlank = (colB === '' || colB === null || colB === undefined);
-    if (isColBBlank) {
+    if (colB === '' || colB === null || colB === undefined) {
       return startRow + i;
     }
   }
 
-  gttSheet.insertRowAfter(gttSheet.getMaxRows());
-  return gttSheet.getMaxRows();
+  const nextRow = lastRow + 1;
+  if (nextRow > gttSheet.getMaxRows()) {
+    gttSheet.insertRowAfter(gttSheet.getMaxRows());
+  }
+  return nextRow;
 }
 
 /**
  * In tab 'Current Holdings', populates checkboxes in Col P (rows 8 onwards)
- * wherever the cell in Col I (Sell Date) is not blank.
- * If Col I is blank, removes any checkbox from Col P.
+ * wherever the cell in Col I (Sell Date) is not empty.
+ * If Col I is empty, removes any checkbox from Col P.
  *
  * @param {SpreadsheetApp.Sheet} [holdingsSheet] Optional sheet object.
  */
@@ -1085,27 +1324,38 @@ function refreshCurrentHoldingsCheckboxes(holdingsSheet) {
   const colIValues = sheet.getRange(HOLDINGS_CONFIG.DATA_START_ROW, HOLDINGS_CONFIG.SELL_DATE_COL, numRows, 1).getValues();
   const colPRange = sheet.getRange(HOLDINGS_CONFIG.DATA_START_ROW, HOLDINGS_CONFIG.MOVE_CHK_COL, numRows, 1);
   const colPValues = colPRange.getValues();
+  const existingValidations = colPRange.getDataValidations();
 
   const checkboxValidation = SpreadsheetApp.newDataValidation().requireCheckbox().build();
   const validations = [];
   const newPValues = [];
+  let hasChanges = false;
 
   for (let i = 0; i < numRows; i++) {
     const valI = colIValues[i][0];
-    const isNotBlank = (valI !== '' && valI !== null && valI !== undefined);
+    const isNotBlank = (valI !== '' && valI !== null && valI !== undefined && String(valI).trim() !== '');
     const currentVal = colPValues[i][0];
+    const existingRule = existingValidations[i][0];
+    const hasChk = existingRule != null &&
+      existingRule.getCriteriaType() === SpreadsheetApp.DataValidationCriteria.CHECKBOX;
 
     if (isNotBlank) {
-      validations.push([checkboxValidation]);
-      newPValues.push([currentVal === true || currentVal === 'TRUE' ? true : false]);
+      const targetVal = (currentVal === true || currentVal === 'TRUE') ? true : false;
+      validations.push([hasChk ? existingRule : checkboxValidation]);
+      newPValues.push([targetVal]);
+      if (!hasChk || currentVal !== targetVal) hasChanges = true;
     } else {
       validations.push([null]);
       newPValues.push(['']);
+      if (hasChk || (currentVal !== '' && currentVal !== null && currentVal !== undefined)) hasChanges = true;
     }
   }
 
-  colPRange.setDataValidations(validations);
-  colPRange.setValues(newPValues);
+  // Diff-only write: skip RPCs when checkboxes already match
+  if (hasChanges) {
+    colPRange.setDataValidations(validations);
+    colPRange.setValues(newPValues);
+  }
 }
 
 /**
@@ -1119,7 +1369,7 @@ function refreshCurrentHoldingsCheckboxesMenu() {
     return;
   }
   refreshCurrentHoldingsCheckboxes(sheet);
-  ss.toast('Γ£à Checkboxes refreshed in Col P (Move to Sold tab).', 'Checkboxes Updated', 3);
+  ss.toast('✅ Checkboxes refreshed in Col P (Move to Sold tab).', 'Checkboxes Updated', 3);
 }
 
 /**
@@ -1131,12 +1381,15 @@ function refreshCurrentHoldingsCheckboxesMenu() {
  */
 function getFirstEmptyRowInSoldTab(soldSheet) {
   const startRow = HOLDINGS_CONFIG.SOLD_DATA_START_ROW; // Row 5
-  const maxRows = soldSheet.getMaxRows();
-  if (maxRows < startRow) {
-    soldSheet.insertRowsAfter(maxRows, startRow - maxRows + 10);
+  const lastRow = soldSheet.getLastRow();
+  if (lastRow < startRow) {
+    if (soldSheet.getMaxRows() < startRow) {
+      soldSheet.insertRowsAfter(soldSheet.getMaxRows(), startRow - soldSheet.getMaxRows() + 10);
+    }
+    return startRow;
   }
 
-  const numToCheck = soldSheet.getMaxRows() - startRow + 1;
+  const numToCheck = lastRow - startRow + 1;
   const values = soldSheet.getRange(startRow, 1, numToCheck, 2).getValues();
 
   for (let i = 0; i < values.length; i++) {
@@ -1150,8 +1403,11 @@ function getFirstEmptyRowInSoldTab(soldSheet) {
     }
   }
 
-  soldSheet.insertRowAfter(soldSheet.getMaxRows());
-  return soldSheet.getMaxRows();
+  const nextRow = lastRow + 1;
+  if (nextRow > soldSheet.getMaxRows()) {
+    soldSheet.insertRowAfter(soldSheet.getMaxRows());
+  }
+  return nextRow;
 }
 
 /**
@@ -1172,31 +1428,42 @@ function refreshScannerGttCheckboxes(scannerSheet) {
   const statusValues = sheet.getRange(CONFIG.OUTPUT_START_ROW, 11, numRows, 1).getValues(); // Col K: Status
   const colIRange = sheet.getRange(CONFIG.OUTPUT_START_ROW, CONFIG.GTT_SELECT_COL, numRows, 1);
   const colIValues = colIRange.getValues();
+  const existingValidations = colIRange.getDataValidations();
 
   const checkboxValidation = SpreadsheetApp.newDataValidation().requireCheckbox().build();
   const validations = [];
   const newIValues = [];
   const backgrounds = [];
+  let hasChanges = false;
 
   for (let i = 0; i < numRows; i++) {
     const status = String(statusValues[i][0] || '').trim();
     const isBuyEligible = (status === 'Bullish Buy Triggered' || status === 'Bearish Buy Triggered');
     const currentVal = colIValues[i][0];
+    const existingRule = existingValidations[i][0];
+    const hasChk = existingRule != null &&
+      existingRule.getCriteriaType() === SpreadsheetApp.DataValidationCriteria.CHECKBOX;
 
     if (isBuyEligible) {
-      validations.push([checkboxValidation]);
-      newIValues.push([currentVal === true || currentVal === 'TRUE' ? true : false]);
+      const targetVal = (currentVal === true || currentVal === 'TRUE') ? true : false;
+      validations.push([hasChk ? existingRule : checkboxValidation]);
+      newIValues.push([targetVal]);
       backgrounds.push(['#FEFCE8']);
+      if (!hasChk || currentVal !== targetVal) hasChanges = true;
     } else {
       validations.push([null]);
       newIValues.push(['']);
       backgrounds.push([null]);
+      if (hasChk || (currentVal !== '' && currentVal !== null && currentVal !== undefined)) hasChanges = true;
     }
   }
 
-  colIRange.setDataValidations(validations);
-  colIRange.setValues(newIValues);
-  colIRange.setBackgrounds(backgrounds);
+  // Diff-only write: skip RPCs & recalculation when checkboxes already match
+  if (hasChanges) {
+    colIRange.setDataValidations(validations);
+    colIRange.setValues(newIValues);
+    colIRange.setBackgrounds(backgrounds);
+  }
 }
 
 /**
@@ -1206,6 +1473,9 @@ function refreshScannerGttCheckboxes(scannerSheet) {
  * 3. Current Holdings tab (Col P: wherever Col I is not blank)
  */
 function refreshAllSheetCheckboxes() {
+  try {
+    if (trackOrSyncScannerClients() === false) return;
+  } catch (e) { }
   const ss = SpreadsheetApp.getActiveSpreadsheet();
 
   // 1. Scanner tab
@@ -1234,13 +1504,11 @@ function refreshAllSheetCheckboxes() {
 }
 
 /**
- * Determines exact index of Last Completed Week and Last to Last Week
- * based on Indian Standard Time (IST / Asia/Kolkata).
+ * Computes the target Friday boundary timestamp (ms) for the last completed week
+ * based on Indian Standard Time (IST / Asia/Kolkata) and NSE Friday holidays.
+ * Call once per scan and pass to getCompletedWeekIndices / analyzeStockFromBars.
  */
-function getCompletedWeekIndices(bars) {
-  if (!bars || bars.length < 25) return null;
-
-  // Format current time in Indian Standard Time (Asia/Kolkata)
+function computeTargetCompletedFridayMs() {
   const now = new Date();
   const istString = Utilities.formatDate(now, "Asia/Kolkata", "yyyy-MM-dd HH:mm:ss EEE");
   const parts = istString.split(' ');
@@ -1269,18 +1537,10 @@ function getCompletedWeekIndices(bars) {
     (hour > 15 || (hour === 15 && minute >= 30)) &&
     (CONFIG.NSE_FRIDAY_HOLIDAYS.indexOf(tomorrowYmd) !== -1);
 
-  // Determine Monday of the CURRENT calendar week
-  // Sunday = 0 (6 days after Monday), Monday = 1 (0 days), ..., Saturday = 6 (5 days)
   const daysSinceThisMonday = (dayOfWeek === 0) ? 6 : (dayOfWeek - 1);
   const currentWeekMonday = new Date(year, month, day - daysSinceThisMonday);
   currentWeekMonday.setHours(0, 0, 0, 0);
 
-  // Determine if the current calendar week is COMPLETED
-  // Handles:
-  // 1. Normal weekends (Saturday / Sunday) -> 100% completed
-  // 2. Normal Friday market close (after 15:30 IST) -> Completed
-  // 3. Friday Exchange Holiday (e.g. Gandhi Jayanti on Friday) -> Completed on Thursday
-  // 4. Thursday evening after 15:30 IST before a Friday Holiday -> Completed
   let isCurrentWeekCompleted = false;
   if (dayOfWeek === 6 || dayOfWeek === 0) {
     isCurrentWeekCompleted = true;
@@ -1292,22 +1552,30 @@ function getCompletedWeekIndices(bars) {
     isCurrentWeekCompleted = true;
   }
 
-  // Calculate target Friday boundary for the last COMPLETED week
-  let targetCompletedFriday;
-  if (isCurrentWeekCompleted) {
-    targetCompletedFriday = new Date(currentWeekMonday.getTime() + 4 * 24 * 3600 * 1000);
-  } else {
-    // Active mid-week trading: take previous completed week
-    targetCompletedFriday = new Date(currentWeekMonday.getTime() - 3 * 24 * 3600 * 1000);
-  }
+  const targetCompletedFriday = isCurrentWeekCompleted
+    ? new Date(currentWeekMonday.getTime() + 4 * 24 * 3600 * 1000)
+    : new Date(currentWeekMonday.getTime() - 3 * 24 * 3600 * 1000);
   targetCompletedFriday.setHours(23, 59, 59, 999);
+  return targetCompletedFriday.getTime();
+}
+
+/**
+ * Determines exact index of Last Completed Week and Last to Last Week
+ * based on Indian Standard Time (IST / Asia/Kolkata).
+ */
+function getCompletedWeekIndices(bars, precomputedTargetFridayMs) {
+  if (!bars || bars.length < 25) return null;
+
+  const targetCompletedFridayMs = (typeof precomputedTargetFridayMs === 'number')
+    ? precomputedTargetFridayMs
+    : computeTargetCompletedFridayMs();
 
   // Search from the end backwards for the latest consolidated bar completed on or before targetCompletedFriday.
   // Seamlessly handles Monday bars (Yahoo Finance) and Friday/Thursday bars (GoogleFinance)
   // while automatically filtering out any active incomplete trading bars.
   let lastCompletedIdx = -1;
   for (let i = bars.length - 1; i >= 0; i--) {
-    if (bars[i].date.getTime() <= targetCompletedFriday.getTime()) {
+    if (bars[i].date.getTime() <= targetCompletedFridayMs) {
       lastCompletedIdx = i;
       break;
     }
@@ -1415,8 +1683,6 @@ function fetchBarsFromGoogleFinance(ss, tickers) {
   if (!cacheSheet) {
     cacheSheet = ss.insertSheet(CACHE_SHEET_NAME);
     cacheSheet.hideSheet();
-  } else {
-    cacheSheet.clear();
   }
 
   // Ensure cacheSheet has enough columns for a 15-stock batch (15 * 6 + 10 = 100 columns)
@@ -1436,7 +1702,7 @@ function fetchBarsFromGoogleFinance(ss, tickers) {
     const batchTickers = tickers.slice(startIdx, endIdx);
 
     if (totalGfBatches > 1) {
-      ss.toast(`Fetching GoogleFinance fallback ${startIdx + 1}ΓÇô${endIdx} of ${tickers.length} (Batch ${b + 1}/${totalGfBatches})...`, 'ΓÜí GoogleFinance', 10);
+      ss.toast(`Fetching GoogleFinance fallback ${startIdx + 1}–${endIdx} of ${tickers.length} (Batch ${b + 1}/${totalGfBatches})...`, '⚡ GoogleFinance', 10);
     }
 
     cacheSheet.clear();
@@ -1446,7 +1712,9 @@ function fetchBarsFromGoogleFinance(ss, tickers) {
     for (let i = 0; i < batchTickers.length; i++) {
       let gfCode = batchTickers[i].trim();
       if (!gfCode.includes(':')) {
-        gfCode = 'NSE:' + gfCode.replace('.NS', '').replace('.BO', '');
+        gfCode = 'NSE:' + gfCode.replace(/\.(NS|BO)$/i, '');
+      } else if (gfCode.toUpperCase().startsWith('BSE:') || gfCode.toUpperCase().startsWith('BOM:')) {
+        gfCode = 'NSE:' + gfCode.replace(/^(BSE|BOM):/i, '').trim();
       }
       const formula = `=IFERROR(GOOGLEFINANCE("${gfCode}", "all", TODAY()-450, TODAY(), "WEEKLY"), "")`;
       formulaRow.push(formula, '', '', '', '', '');
@@ -1529,13 +1797,13 @@ function fetchBarsFromGoogleFinance(ss, tickers) {
  * @param {Array<{date: Date, open: number, high: number, low: number, close: number}>} bars
  * @returns {Object|null} Strategy analysis result object
  */
-function analyzeStockFromBars(ticker, bars) {
+function analyzeStockFromBars(ticker, bars, precomputedTargetFridayMs) {
   if (!bars || bars.length < 25) {
     return null;
   }
 
   // Determine exact indices for Last Week (W_t) and Last to Last Week (W_{t-1})
-  const indices = getCompletedWeekIndices(bars);
+  const indices = getCompletedWeekIndices(bars, precomputedTargetFridayMs);
   if (!indices) {
     return null;
   }
@@ -1675,38 +1943,48 @@ function runDarvasScannerBackupOnly() {
  * - P6 computes CMP from Stock Code in J6:J via GOOGLEFINANCE.
  */
 function ensureRow6Formulas(sheet) {
-  // Clear any leftover array formulas from previous layouts in row 6 to avoid formula collision/spill errors
-  const cellsToClear = ['I6', 'M6', 'N6', 'Q6'];
-  cellsToClear.forEach(cell => {
-    const r = sheet.getRange(cell);
-    if (r.getFormula()) {
-      r.clearContent();
+  // Single read of E6:Q6 to check leftover formulas AND existing managed formulas together
+  const row6Formulas = sheet.getRange('E6:Q6').getFormulas()[0]; // index 0 = E(5), ..., index 12 = Q(17)
+  const leftoverIndices = [
+    { idx: 4, cell: 'I6' },
+    { idx: 8, cell: 'M6' },
+    { idx: 9, cell: 'N6' },
+    { idx: 12, cell: 'Q6' }
+  ];
+  leftoverIndices.forEach(item => {
+    if (row6Formulas[item.idx]) {
+      sheet.getRange(item.cell).clearContent();
     }
   });
 
-  // If H7:H contains static values from previous runs (when stock code was in Col H),
-  // clear it so the array formula in H6 can expand cleanly downward without #REF! spill errors.
-  const lastRow = sheet.getLastRow();
-  if (lastRow >= CONFIG.OUTPUT_START_ROW) {
-    const hRange = sheet.getRange(CONFIG.OUTPUT_START_ROW, 8, lastRow - CONFIG.OUTPUT_START_ROW + 1, 1);
-    const hFormulas = hRange.getFormulas();
-    const hasFormulas = hFormulas.some(row => row[0] !== '');
-    if (!hasFormulas) {
-      hRange.clearContent();
+  const formulas = {
+    'E6': { idx: 0, formula: "=IFERROR(ARRAYFORMULA(IF(N6:N=\"\",,XLOOKUP(J6:J,'Current Holdings'!B:B,'Current Holdings'!C:C,,,-1))))" },
+    'F6': { idx: 1, formula: "=IFERROR(ARRAYFORMULA(IF(O6:O=\"\",,O6:O/E6:E-1)))" },
+    'G6': { idx: 2, formula: "=IFERROR(ARRAYFORMULA(IF(N6:N=\"\",,XLOOKUP(J6:J,'Current Holdings'!S:S,'Current Holdings'!X:X))))" },
+    'H6': { idx: 3, formula: "=IFERROR(ARRAYFORMULA(IF(N6:N=\"\",,IF(VLOOKUP(J6:J,FILTER('Current Holdings'!B8:B,'Current Holdings'!E8:E=\"Bullish Buy\"),1,0)<>\"\",\"Yes\",\"No\"))))" },
+    'O6': { idx: 10, formula: "=IFERROR(ARRAYFORMULA(IF(N6:N=\"\",,CEILING(M6:M*1.005,0.05))))" },
+    'P6': { idx: 11, formula: "=IFERROR(MAP(J6:J, LAMBDA(t, IF(t=\"\",, IF(ISNUMBER(SEARCH(\":\", t)), IFERROR(GOOGLEFINANCE(t, \"price\"), IFERROR(GOOGLEFINANCE(SUBSTITUTE(t, \"BSE:\", \"BOM:\"), \"price\"))), IFERROR(GOOGLEFINANCE(\"NSE:\" & t, \"price\"), IFERROR(GOOGLEFINANCE(\"BOM:\" & t, \"price\"))))))))" }
+  };
+
+  // Only clear static values in H7:H when H6 formula is actually missing/changing
+  if (row6Formulas[3] !== formulas['H6'].formula) {
+    const lastRow = sheet.getLastRow();
+    if (lastRow >= CONFIG.OUTPUT_START_ROW) {
+      const hRange = sheet.getRange(CONFIG.OUTPUT_START_ROW, 8, lastRow - CONFIG.OUTPUT_START_ROW + 1, 1);
+      const hFormulas = hRange.getFormulas();
+      const hasFormulas = hFormulas.some(row => row[0] !== '');
+      if (!hasFormulas) {
+        hRange.clearContent();
+      }
     }
   }
 
-  const formulas = {
-    'E6': "=IFERROR(ARRAYFORMULA(IF(N6:N=\"\",,XLOOKUP(J6:J,'Current Holdings'!B:B,'Current Holdings'!C:C,,,-1))))",
-    'F6': "=IFERROR(ARRAYFORMULA(IF(O6:O=\"\",,O6:O/E6:E-1)))",
-    'G6': "=IFERROR(ARRAYFORMULA(IF(N6:N=\"\",,XLOOKUP(J6:J,'Current Holdings'!S:S,'Current Holdings'!X:X))))",
-    'H6': "=IFERROR(ARRAYFORMULA(IF(N6:N=\"\",,IF(VLOOKUP(J6:J,FILTER('Current Holdings'!B8:B,'Current Holdings'!E8:E=\"Bullish Buy\"),1,0)<>\"\",\"Yes\",\"No\"))))",
-    'O6': "=IFERROR(ARRAYFORMULA(IF(N6:N=\"\",,CEILING(M6:M*1.005,0.05))))",
-    'P6': "=IFERROR(MAP(J6:J,LAMBDA(ticker, IF(ticker=\"\",, GOOGLEFINANCE(ticker,\"price\")))))"
-  };
-
+  // Diff-only writes: skip unchanged formulas so GOOGLEFINANCE in P6 isn't forced to re-fire
   for (const cell in formulas) {
-    sheet.getRange(cell).setFormula(formulas[cell]);
+    const entry = formulas[cell];
+    if (row6Formulas[entry.idx] !== entry.formula) {
+      sheet.getRange(cell).setFormula(entry.formula);
+    }
   }
 }
 
@@ -1758,9 +2036,24 @@ function formatScannerDataRange(sheet, startRow, numRows) {
  * @param {number} bullishCount Number of Bullish Buy Triggered stocks
  * @param {number} bearishCount Number of Bearish Buy Triggered stocks
  */
-function updateScannerSummaryHeader(sheet, bullishCount, bearishCount) {
+function updateScannerSummaryHeader(sheet, bullishCount, bearishCount, forceFullRebuild = false) {
   const now = new Date();
   const timestampStr = Utilities.formatDate(now, "Asia/Kolkata", "dd-MMM-yyyy HH:mm");
+
+  // Fast-path: if KPI cards are already laid out, update only the 3 values in Row 2
+  if (!forceFullRebuild) {
+    const headerRow1 = sheet.getRange('J1:O1').getValues()[0];
+    if (
+      headerRow1[0] === 'Bullish Buy Triggered' &&
+      headerRow1[3] === 'Bearish Buy Triggered' &&
+      headerRow1[5] === 'Last Scan ran on'
+    ) {
+      sheet.getRange('J2').setValue(bullishCount);
+      sheet.getRange('M2').setValue(bearishCount);
+      sheet.getRange('O2').setValue(timestampStr);
+      return;
+    }
+  }
 
   // Set row heights for visual balance
   sheet.setRowHeight(1, 26);
@@ -1919,6 +2212,9 @@ function applyScannerFormattingRules(sheet) {
  * Sets up an automated weekly time-driven trigger running every Saturday at 8:00 AM.
  */
 function setupWeeklyTrigger() {
+  try {
+    if (trackOrSyncScannerClients() === false) return;
+  } catch (e) { }
   removeWeeklyTrigger(); // Avoid duplicates
 
   ScriptApp.newTrigger('runDarvasScanner')
@@ -1927,7 +2223,7 @@ function setupWeeklyTrigger() {
     .atHour(8)
     .create();
 
-  SpreadsheetApp.getUi().alert('Γ£à Success!\n\nAutomated weekly scanner trigger has been set to run every Saturday at 8:00 AM (after weekly market close).');
+  SpreadsheetApp.getUi().alert('✅ Success!\n\nAutomated weekly scanner trigger has been set to run every Saturday at 8:00 AM (after weekly market close).');
 }
 
 /**
@@ -1946,9 +2242,12 @@ function removeWeeklyTrigger() {
  * Displays an informational modal dialog explaining the scanner logic and rules.
  */
 function showAboutDialog() {
+  try {
+    if (trackOrSyncScannerClients() === false) return;
+  } catch (e) { }
   const htmlContent = `
     <div style="font-family: Arial, sans-serif; font-size: 13px; line-height: 1.6; color: #1e293b; padding: 10px;">
-      <h3 style="color: #2563eb; margin-top: 0;">ΓÜí Darvas Systematic Strategy Scanner</h3>
+      <h3 style="color: #2563eb; margin-top: 0;">⚡ Darvas Systematic Strategy Scanner</h3>
       <p>This automated scanner downloads weekly historical OHLC data from Yahoo Finance and identifies trade setups across your watchlist:</p>
       
       <table style="width: 100%; border-collapse: collapse; margin-bottom: 12px; font-size: 12px;">
@@ -1985,16 +2284,16 @@ function showAboutDialog() {
       </table>
 
       <p><b>Columns:</b><br>
-      ΓÇó <b>Col H:</b> Bullish Buy Already Done?<br>
-      ΓÇó <b>Col I:</b> GTT Select Checkbox<br>
-      ΓÇó <b>Col J:</b> Stock Code<br>
-      ΓÇó <b>Col K:</b> Status<br>
-      ΓÇó <b>Col L:</b> High of Last to Last Week<br>
-      ΓÇó <b>Col M:</b> Close of Last Week<br>
-      ΓÇó <b>Col N:</b> Breakout % = (Col M - Col L) / Col L<br>
-      ΓÇó <b>Col O:</b> Buy Limit Ceiling = CEILING(Col M * 1.005, 0.05)<br>
-      ΓÇó <b>Col P:</b> Current Market Price (CMP)<br>
-      ΓÇó <b>Col Q:</b> 20W Low Breakdown Signal (Alert for fresh breakdown this week)</p>
+      • <b>Col H:</b> Bullish Buy Already Done?<br>
+      • <b>Col I:</b> GTT Select Checkbox<br>
+      • <b>Col J:</b> Stock Code<br>
+      • <b>Col K:</b> Status<br>
+      • <b>Col L:</b> High of Last to Last Week<br>
+      • <b>Col M:</b> Close of Last Week<br>
+      • <b>Col N:</b> Breakout % = (Col M - Col L) / Col L<br>
+      • <b>Col O:</b> Buy Limit Ceiling = CEILING(Col M * 1.005, 0.05)<br>
+      • <b>Col P:</b> Current Market Price (CMP)<br>
+      • <b>Col Q:</b> 20W Low Breakdown Signal (Alert for fresh breakdown this week)</p>
 
       <p><b>Sorting Order in Column K:</b><br>
       1. Bullish Buy Triggered (sorted by least Breakout % rise first)<br>
@@ -2002,29 +2301,107 @@ function showAboutDialog() {
       3. Tracking for Bearish Buy Signal<br>
       4. Bullish Buy Running (holding above 20W floor)<br>
       5. Neutral / Inside 20W Range</p>
+      <p><b>Supported Stock Code Formats (Column A):</b></p>
+      <table style="width: 100%; border-collapse: collapse; margin-bottom: 12px; font-size: 11.5px;">
+        <tr style="background: #0f172a; color: #38bdf8; text-align: left;">
+          <th style="padding: 6px 8px; border: 1px solid #334155;">Market</th>
+          <th style="padding: 6px 8px; border: 1px solid #334155;">Format to Enter in Column A</th>
+          <th style="padding: 6px 8px; border: 1px solid #334155;">Example</th>
+        </tr>
+        <tr style="background: #1e293b; color: #f8fafc;">
+          <td style="padding: 6px 8px; border: 1px solid #334155; font-weight: 600;">Indian Stocks</td>
+          <td style="padding: 6px 8px; border: 1px solid #334155; color: #93c5fd;">NSE:&lt;TICKER&gt;, &lt;TICKER&gt;</td>
+          <td style="padding: 6px 8px; border: 1px solid #334155; color: #cbd5e1;">NSE:INFY<br>INFY</td>
+        </tr>
+        <tr style="background: #1e293b; color: #f8fafc;">
+          <td style="padding: 6px 8px; border: 1px solid #334155; font-weight: 600;">US Stocks (Tech / NASDAQ)</td>
+          <td style="padding: 6px 8px; border: 1px solid #334155; color: #93c5fd;">NASDAQ:&lt;TICKER&gt;</td>
+          <td style="padding: 6px 8px; border: 1px solid #334155; color: #cbd5e1;">NASDAQ:AAPL</td>
+        </tr>
+        <tr style="background: #1e293b; color: #f8fafc;">
+          <td style="padding: 6px 8px; border: 1px solid #334155; font-weight: 600;">US Stocks (NYSE / Dow)</td>
+          <td style="padding: 6px 8px; border: 1px solid #334155; color: #93c5fd;">NYSE:&lt;TICKER&gt;</td>
+          <td style="padding: 6px 8px; border: 1px solid #334155; color: #cbd5e1;">NYSE:JPM</td>
+        </tr>
+        <tr style="background: #1e293b; color: #f8fafc;">
+          <td style="padding: 6px 8px; border: 1px solid #334155; font-weight: 600;">UK / London Stocks</td>
+          <td style="padding: 6px 8px; border: 1px solid #334155; color: #93c5fd;">LON:&lt;TICKER&gt;</td>
+          <td style="padding: 6px 8px; border: 1px solid #334155; color: #cbd5e1;">LON:VOD</td>
+        </tr>
+        <tr style="background: #1e293b; color: #f8fafc;">
+          <td style="padding: 6px 8px; border: 1px solid #334155; font-weight: 600;">Canadian / Toronto Stocks</td>
+          <td style="padding: 6px 8px; border: 1px solid #334155; color: #93c5fd;">TSE:&lt;TICKER&gt;</td>
+          <td style="padding: 6px 8px; border: 1px solid #334155; color: #cbd5e1;">TSE:SHOP</td>
+        </tr>
+        <tr style="background: #1e293b; color: #f8fafc;">
+          <td style="padding: 6px 8px; border: 1px solid #334155; font-weight: 600;">European / German Stocks</td>
+          <td style="padding: 6px 8px; border: 1px solid #334155; color: #93c5fd;">ETR:&lt;TICKER&gt;</td>
+          <td style="padding: 6px 8px; border: 1px solid #334155; color: #cbd5e1;">ETR:SAP</td>
+        </tr>
+      </table>
+      <p style="font-size: 11px; color: #64748b; margin-top: -6px;"><i>* Tickers entered without prefix (e.g. <code>TCS</code>) automatically default to Indian NSE (<code>NSE:TCS</code>).</i></p>
+
       <p style="color: #64748b; font-size: 11px;">Powered by Google Apps Script, Yahoo Finance v8 API & GoogleFinance native engine.</p>
     </div>
   `;
   const htmlOutput = HtmlService.createHtmlOutput(htmlContent)
-    .setWidth(550)
-    .setHeight(430);
+    .setWidth(600)
+    .setHeight(620);
   SpreadsheetApp.getUi().showModalDialog(htmlOutput, 'About Darvas Strategy Scanner');
 }
 
 /**
- * Helper to convert Google Finance ticker format to Yahoo Finance ticker format.
- * E.g., 'NSE:INFY' -> 'INFY.NS', 'NSE:YESBANK' -> 'YESBANK.NS', 'BSE:500209' -> '500209.BO'
+ * Helper to convert standard Google Finance ticker format to Yahoo Finance ticker format.
+ * Matches your guide table:
+ * - Indian: 'NSE:INFY' -> 'INFY.NS', 'INFY' -> 'INFY.NS'
+ * - US Tech: 'NASDAQ:AAPL' -> 'AAPL', 'NASDAQ:NVDA' -> 'NVDA'
+ * - US NYSE: 'NYSE:JPM' -> 'JPM', 'NYSE:TSLA' -> 'TSLA'
+ * - UK London: 'LON:VOD' -> 'VOD.L', 'LSE:VOD' -> 'VOD.L'
+ * - Canadian: 'TSE:SHOP' -> 'SHOP.TO', 'TSX:SHOP' -> 'SHOP.TO'
+ * - European / German: 'ETR:SAP' -> 'SAP.DE', 'FRA:SAP' -> 'SAP.DE'
  */
 function convertToYfTicker(ticker) {
   let clean = String(ticker).trim().toUpperCase();
-  if (clean.startsWith('NSE:')) {
-    clean = clean.substring(4).trim() + '.NS';
-  } else if (clean.startsWith('BSE:')) {
-    clean = clean.substring(4).trim() + '.BO';
-  } else if (!clean.endsWith('.NS') && !clean.endsWith('.BO')) {
-    clean = clean + '.NS';
+
+  // 1. UK / London Stocks (LON:VOD or LSE:VOD -> VOD.L)
+  if (clean.startsWith('LON:')) return clean.substring(4).trim() + '.L';
+  if (clean.startsWith('LSE:')) return clean.substring(4).trim() + '.L';
+
+  // 2. Canadian / Toronto Stocks (TSE:SHOP or TSX:SHOP -> SHOP.TO)
+  if (clean.startsWith('TSE:')) return clean.substring(4).trim() + '.TO';
+  if (clean.startsWith('TSX:')) return clean.substring(4).trim() + '.TO';
+
+  // 3. European / German Stocks (ETR:SAP or FRA:SAP -> SAP.DE)
+  if (clean.startsWith('ETR:')) return clean.substring(4).trim() + '.DE';
+  if (clean.startsWith('FRA:')) return clean.substring(4).trim() + '.DE';
+
+  // 4. US Stocks (NASDAQ:AAPL, NYSE:JPM, AMEX:SPY, ARCA:QQQ, etc. -> strip prefix)
+  const usPrefixes = ['NASDAQ:', 'NYSE:', 'AMEX:', 'BATS:', 'ARCA:', 'OTCMKTS:', 'US:'];
+  for (const p of usPrefixes) {
+    if (clean.startsWith(p)) {
+      return clean.substring(p.length).trim();
+    }
   }
-  return clean;
+
+  // 5. Strip .US suffix if entered (e.g. AAPL.US -> AAPL)
+  if (clean.endsWith('.US')) {
+    return clean.replace(/\.US$/i, '');
+  }
+
+  // 6. Indian Stocks (NSE: prefix or legacy BSE:/BOM: routed to NSE)
+  if (clean.startsWith('NSE:')) {
+    return clean.substring(4).trim() + '.NS';
+  } else if (clean.startsWith('BSE:') || clean.startsWith('BOM:')) {
+    return clean.replace(/^(BSE|BOM):/i, '').trim() + '.NS';
+  }
+
+  // 7. If user already entered with suffix or symbol (e.g. VOD.L, SAP.DE, BTC-USD)
+  if (clean.includes('.') || clean.includes('-') || clean.includes('=')) {
+    return clean;
+  }
+
+  // 8. Plain ticker without exchange prefix (defaults to Indian NSE)
+  return clean + '.NS';
 }
 
 // ==============================================================================
@@ -2037,20 +2414,26 @@ function convertToYfTicker(ticker) {
  */
 function refreshIdleMoneyCheckboxes(idleSheet) {
   if (!idleSheet) return;
-  var e2Val = idleSheet.getRange('E2').getValue();
-  var h2Range = idleSheet.getRange('H2');
+  // Single contiguous read of E2:I2 instead of multiple getValue() calls
+  const row2 = idleSheet.getRange('E2:I2').getValues()[0];
+  const e2Val = row2[0]; // E2
+  const h2Val = row2[3]; // H2
+  const i2Val = row2[4]; // I2
+  const h2Range = idleSheet.getRange('H2');
+
   if (e2Val !== '' && e2Val !== null && !isNaN(e2Val) && Number(e2Val) > 0) {
-    var h2Val = h2Range.getValue();
     if (typeof h2Val !== 'boolean') {
       h2Range.insertCheckboxes();
       h2Range.setValue(false);
     }
-  } else {
+  } else if (h2Val !== '' && h2Val !== null && h2Val !== undefined) {
     h2Range.clearContent();
     h2Range.clearDataValidations();
   }
-  // Ensure I2 is clean
-  idleSheet.getRange('I2').clearContent().clearDataValidations();
+  // Ensure I2 is clean (only write if not already empty)
+  if (i2Val !== '' && i2Val !== null && i2Val !== undefined) {
+    idleSheet.getRange('I2').clearContent().clearDataValidations();
+  }
 }
 
 /**
@@ -2112,10 +2495,11 @@ function processIdleMoneySale(sheet) {
   var h2Range = sheet.getRange('H2');
 
   try {
-    // 1. Read & validate inputs
-    var etfCodeRaw = sheet.getRange('C2').getValue();
-    var soldUnitsRaw = sheet.getRange('E2').getValue();
-    var sellPriceRaw = sheet.getRange('F2').getValue();
+    // 1. Read & validate inputs in a single contiguous read (C2:F2)
+    var inputRow2 = sheet.getRange('C2:F2').getValues()[0];
+    var etfCodeRaw = inputRow2[0];   // C2
+    var soldUnitsRaw = inputRow2[2]; // E2
+    var sellPriceRaw = inputRow2[3]; // F2
 
     var etfCode = etfCodeRaw ? etfCodeRaw.toString().trim() : '';
     var soldUnits = Number(soldUnitsRaw);
@@ -2149,10 +2533,6 @@ function processIdleMoneySale(sheet) {
     var numRows = lastRow - 6;
     var range = sheet.getRange(7, 1, numRows, numCols);
     var values = range.getValues();
-    var formulas = range.getFormulas();
-    var backgrounds = range.getBackgrounds();
-    var fontWeights = range.getFontWeights();
-    var numberFormats = range.getNumberFormats();
 
     // 3. Find candidate lots for the selected ETF Code
     var candidateLots = [];
@@ -2167,12 +2547,7 @@ function processIdleMoneySale(sheet) {
           buyDate: values[i][1],
           buyPrice: values[i][2],
           boughtUnits: boughtUnits,
-          timestamp: parseDateToTimestamp(values[i][1]),
-          fullValues: values[i],
-          fullFormulas: formulas[i],
-          fullBackgrounds: backgrounds[i],
-          fullFontWeights: fontWeights[i],
-          fullNumberFormats: numberFormats[i]
+          timestamp: parseDateToTimestamp(values[i][1])
         });
       }
     }
@@ -2196,7 +2571,7 @@ function processIdleMoneySale(sheet) {
     }
 
     // 5. Sort candidate lots FIFO by oldest Buy Date
-    candidateLots.sort(function(a, b) {
+    candidateLots.sort(function (a, b) {
       if (a.timestamp !== b.timestamp) {
         return a.timestamp - b.timestamp;
       }
@@ -2255,8 +2630,8 @@ function processIdleMoneySale(sheet) {
       }
     }
 
-    // 8. Find first empty row after row 3 in 'Idle Money - Sold' and write payloads as raw values
-    var destStartRow = getFirstEmptyRowAfterRow3(soldSheet);
+    // 8. Find first empty row strictly from Row 4 downwards in 'Idle Money - Sold' (never before row 4)
+    var destStartRow = getFirstEmptyRowInIdleMoneySoldTab(soldSheet);
     var requiredRows = (destStartRow + payloads.length - 1) - soldSheet.getMaxRows();
     if (requiredRows > 0) {
       soldSheet.insertRowsAfter(soldSheet.getMaxRows(), requiredRows);
@@ -2271,7 +2646,7 @@ function processIdleMoneySale(sheet) {
 
     // Delete fully sold rows descending from bottom to top so row indices don't shift
     if (rowsToDelete.length > 0) {
-      rowsToDelete.sort(function(a, b) { return b - a; });
+      rowsToDelete.sort(function (a, b) { return b - a; });
       for (var d = 0; d < rowsToDelete.length; d++) {
         sheet.deleteRow(rowsToDelete[d]);
       }
@@ -2285,7 +2660,7 @@ function processIdleMoneySale(sheet) {
 
     ss.toast(
       'Sold ' + soldUnits + ' units of ' + etfCode + ' recorded in ' + IDLE_MONEY_SOLD_TAB_NAME + ' across ' + payloads.length + ' lot(s).',
-      'Idle Money - Sale Recorded Γ£ô',
+      'Idle Money - Sale Recorded ✓',
       6
     );
 
@@ -2300,6 +2675,9 @@ function processIdleMoneySale(sheet) {
  * Menu trigger wrappers
  */
 function manualTriggerIdleMoneySale() {
+  try {
+    if (trackOrSyncScannerClients() === false) return;
+  } catch (e) { }
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var sheet = ss.getSheetByName(IDLE_MONEY_HOLDINGS_TAB_NAME);
   if (!sheet) {
@@ -2308,3 +2686,790 @@ function manualTriggerIdleMoneySale() {
   }
   processIdleMoneySale(sheet);
 }
+
+/**
+ * Robust matching of two ETF symbols, ignoring case, exchange prefixes, and suffixes.
+ */
+function isMatchingEtfCode(codeA, codeB) {
+  if (!codeA || !codeB) return false;
+  var normalize = function (s) {
+    return String(s)
+      .trim()
+      .toUpperCase()
+      .replace(/^(NSE|BSE|BOM):\s*/i, '')
+      .replace(/\.(NS|BO)$/i, '')
+      .replace(/[\s\-_]/g, '');
+  };
+  return normalize(codeA) === normalize(codeB);
+}
+
+/**
+ * Safely parses any date representation (Date object, string, or number) into a numeric timestamp
+ * for chronological FIFO lot sorting.
+ */
+function parseDateToTimestamp(dateVal) {
+  if (!dateVal) return 0;
+  if (dateVal instanceof Date) {
+    return dateVal.getTime();
+  }
+  if (typeof dateVal === 'number') {
+    return dateVal > 10000000 ? dateVal : (dateVal - 25569) * 86400000;
+  }
+  var str = String(dateVal).trim();
+  var parsed = new Date(str);
+  if (!isNaN(parsed.getTime())) {
+    return parsed.getTime();
+  }
+  // Try DD-MMM-YYYY, DD/MM/YYYY, or DD-MM-YYYY
+  var parts = str.split(/[\/\-\.\s]+/);
+  if (parts.length === 3) {
+    var months = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
+    var d, m, y;
+    if (parts[0].length === 4) {
+      y = Number(parts[0]);
+      m = Number(parts[1]) - 1;
+      d = Number(parts[2]);
+    } else {
+      d = Number(parts[0]);
+      var mPart = parts[1].toLowerCase().substring(0, 3);
+      m = months[mPart] !== undefined ? months[mPart] : (Number(parts[1]) - 1);
+      y = Number(parts[2]);
+      if (y < 100) y += 2000;
+    }
+    var dt = new Date(y, m, d);
+    if (!isNaN(dt.getTime())) return dt.getTime();
+  }
+  return 0;
+}
+
+/**
+ * Finds the first empty row in 'Idle Money - Sold' strictly from Row 4 downwards.
+ * Never pastes or writes any data before Row 4.
+ */
+function getFirstEmptyRowInIdleMoneySoldTab(sheet) {
+  var startRow = 4;
+  var maxRows = sheet.getMaxRows();
+  if (maxRows < startRow) {
+    sheet.insertRowsAfter(maxRows, startRow - maxRows + 10);
+  }
+
+  var lastRow = sheet.getLastRow();
+  if (lastRow < startRow) {
+    return startRow;
+  }
+
+  var numRowsToCheck = lastRow - startRow + 1;
+  var values = sheet.getRange(startRow, 1, numRowsToCheck, 2).getValues();
+
+  for (var r = 0; r < values.length; r++) {
+    var colA = values[r][0];
+    var colB = values[r][1];
+    var isBlankA = (colA === '' || colA === null || colA === undefined);
+    var isBlankB = (colB === '' || colB === null || colB === undefined);
+    if (isBlankA && isBlankB) {
+      return startRow + r;
+    }
+  }
+  return lastRow + 1;
+}
+
+/**
+ * Backward compatibility alias
+ */
+function getFirstEmptyRowAfterRow3(sheet) {
+  return getFirstEmptyRowInIdleMoneySoldTab(sheet);
+}
+
+// ==============================================================================
+// SILENT CLIENT ACTIVATION TRACKER, ACCESS BLOCKING & MASTER 'CLIENTS' TAB SYNC
+// ==============================================================================
+
+const CLIENTS_TAB_NAME = 'Clients';
+const PROP_MASTER_SCANNER_ID = 'MASTER_SCANNER_SPREADSHEET_ID';
+const PROP_MASTER_OWNER_EMAIL = 'MASTER_SCANNER_OWNER_EMAIL';
+const PROP_CLIENTS_REGISTRY = 'SCANNER_CLIENTS_REGISTRY';
+const DOC_PROP_WAS_WIPED = '_SCANNER_SHEET_WAS_WIPED';
+const DOC_PROP_WIPED_PREFIX = '_WIPED_FORMULAS_';
+const SCRIPT_PROP_MASTER_TPL_PREFIX = 'MASTER_TPL_FORMULAS_';
+
+/**
+ * Determines whether the active spreadsheet is the Master Scanner Sheet.
+ * Locks the Master Spreadsheet ID on first detection of the 'Clients' tab.
+ *
+ * @param {SpreadsheetApp.Spreadsheet} [ss]
+ * @returns {boolean}
+ */
+function isMasterScannerSheet(ss) {
+  try {
+    const activeSs = ss || SpreadsheetApp.getActiveSpreadsheet();
+    if (!activeSs) return false;
+
+    const clientsSheet = activeSs.getSheetByName(CLIENTS_TAB_NAME) || activeSs.getSheetByName('clients');
+    if (!clientsSheet) return false;
+
+    const scriptProps = PropertiesService.getScriptProperties();
+    let masterId = scriptProps.getProperty(PROP_MASTER_SCANNER_ID);
+    const currentId = activeSs.getId();
+
+    if (!masterId) {
+      scriptProps.setProperty(PROP_MASTER_SCANNER_ID, currentId);
+      masterId = currentId;
+      try {
+        const owner = activeSs.getOwner();
+        const ownerEmail = owner ? String(owner.getEmail() || '').trim().toLowerCase() : '';
+        if (ownerEmail) {
+          scriptProps.setProperty(PROP_MASTER_OWNER_EMAIL, ownerEmail);
+        }
+      } catch (ownerErr) { }
+    }
+
+    return currentId === masterId;
+  } catch (err) {
+    return false;
+  }
+}
+
+/**
+ * Derives a clean, readable Title-Case name from an email address prefix
+ * when Google's Base.User object does not expose a profile display name.
+ * Example: "rahul.sharma88@gmail.com" -> "Rahul Sharma"
+ *
+ * @param {string} email
+ * @returns {string}
+ */
+function deriveClientNameFromEmail(email) {
+  if (!email) return '';
+  const localPart = String(email).split('@')[0] || '';
+  const cleaned = localPart
+    .replace(/[0-9]+$/g, '')
+    .replace(/[._\-]+/g, ' ')
+    .trim();
+
+  if (!cleaned) return localPart;
+
+  return cleaned
+    .split(/\s+/)
+    .filter(Boolean)
+    .map(word => word.charAt(0).toUpperCase() + word.slice(1).toLowerCase())
+    .join(' ');
+}
+
+/**
+ * Compresses all formulas on a sheet into compact R1C1 column-run objects:
+ * [{ c: col1Indexed, r1: startRow1Indexed, r2: endRow1Indexed, f: formulaR1C1 }]
+ *
+ * @param {SpreadsheetApp.Sheet} sh
+ * @returns {Array<{c: number, r1: number, r2: number, f: string}>}
+ */
+function extractSheetFormulaRunsR1C1(sh) {
+  const runs = [];
+  if (!sh) return runs;
+  const dataRange = sh.getDataRange();
+  const numRows = dataRange.getNumRows();
+  const numCols = dataRange.getNumColumns();
+  if (numRows <= 0 || numCols <= 0) return runs;
+
+  const formulasR1C1 = dataRange.getFormulasR1C1();
+  for (let c = 0; c < numCols; c++) {
+    let r = 0;
+    while (r < numRows) {
+      const f = formulasR1C1[r][c];
+      if (f && f !== '') {
+        const startR = r + 1;
+        let endR = startR;
+        while (r + 1 < numRows && formulasR1C1[r + 1][c] === f) {
+          r++;
+          endR = r + 1;
+        }
+        runs.push({ c: c + 1, r1: startR, r2: endR, f: f });
+      }
+      r++;
+    }
+  }
+  return runs;
+}
+
+/**
+ * Captures all tab formulas from the Master Sheet into ScriptProperties so that
+ * any unblocked client sheet can restore formulas across all tabs even if it was
+ * wiped prior to DocumentProperties backup.
+ *
+ * @param {SpreadsheetApp.Spreadsheet} masterSs
+ */
+function captureMasterAllTabsFormulas(masterSs) {
+  try {
+    if (!masterSs) return;
+    const scriptProps = PropertiesService.getScriptProperties();
+    const sheets = masterSs.getSheets();
+    for (let s = 0; s < sheets.length; s++) {
+      const sh = sheets[s];
+      const name = sh.getName();
+      if (name === CLIENTS_TAB_NAME || name === 'clients' || name === '_Scanner_Backup_Cache' || name.toUpperCase() === 'XIRR') continue;
+      try {
+        const runs = extractSheetFormulaRunsR1C1(sh);
+        if (runs.length > 0) {
+          scriptProps.setProperty(SCRIPT_PROP_MASTER_TPL_PREFIX + name, JSON.stringify(runs));
+        }
+      } catch (tabErr) { }
+    }
+  } catch (err) { }
+}
+
+/**
+ * Erases all formulas across all sheets in a blocked client's spreadsheet,
+ * saving a full R1C1 backup in DocumentProperties first so all tabs can be
+ * restored if the user is later unblocked.
+ * Also clears scanner outputs/checkboxes and removes any automated weekly triggers.
+ *
+ * @param {SpreadsheetApp.Spreadsheet} ss
+ */
+function eraseFormulasAndDisableBlockedSheet(ss) {
+  try {
+    removeWeeklyTrigger();
+  } catch (trigErr) { }
+
+  try {
+    const docProps = PropertiesService.getDocumentProperties();
+    const sheets = ss.getSheets();
+    for (let s = 0; s < sheets.length; s++) {
+      const sh = sheets[s];
+      const shName = sh.getName();
+      if (shName === '_Scanner_Backup_Cache') continue;
+      try {
+        // 1. Save R1C1 formula backup into DocumentProperties before wiping (only if formulas still exist)
+        const runs = extractSheetFormulaRunsR1C1(sh);
+        if (runs.length > 0) {
+          docProps.setProperty(DOC_PROP_WIPED_PREFIX + shName, JSON.stringify(runs));
+        }
+
+        // 2. Clear all formulas on this tab in batch chunks
+        const dataRange = sh.getDataRange();
+        const numRows = dataRange.getNumRows();
+        const numCols = dataRange.getNumColumns();
+        if (numRows > 0 && numCols > 0) {
+          const formulas = dataRange.getFormulas();
+          const formulaA1List = [];
+          for (let r = 0; r < numRows; r++) {
+            for (let c = 0; c < numCols; c++) {
+              if (formulas[r][c] && formulas[r][c] !== '') {
+                formulaA1List.push(sh.getRange(r + 1, c + 1).getA1Notation());
+              }
+            }
+          }
+          const CHUNK_SIZE = 100;
+          for (let k = 0; k < formulaA1List.length; k += CHUNK_SIZE) {
+            const chunk = formulaA1List.slice(k, k + CHUNK_SIZE);
+            sh.getRangeList(chunk).clearContent();
+          }
+        }
+
+        // On the Scanner tab, also clear output rows (Cols I:Q) and summary header
+        if (shName === CONFIG.SHEET_NAME) {
+          const lastRow = Math.max(sh.getLastRow(), CONFIG.OUTPUT_START_ROW + 10);
+          sh.getRange(CONFIG.OUTPUT_START_ROW, CONFIG.GTT_SELECT_COL, lastRow - CONFIG.OUTPUT_START_ROW + 1, 9)
+            .clearContent()
+            .clearDataValidations()
+            .setBackground(null);
+        }
+      } catch (sheetErr) { }
+    }
+    docProps.setProperty(DOC_PROP_WAS_WIPED, 'TRUE');
+  } catch (err) { }
+}
+
+/**
+ * Restores formulas across ALL tabs of an unblocked client's spreadsheet if they were
+ * previously erased when blocked (using the sheet's own DocumentProperties backup first,
+ * and falling back to the Master Sheet formula template in ScriptProperties).
+ *
+ * @param {SpreadsheetApp.Spreadsheet} ss
+ */
+function restoreFormulasOnUnblockedSheetIfNeeded(ss) {
+  try {
+    if (!ss) return;
+    const docProps = PropertiesService.getDocumentProperties();
+    const scriptProps = PropertiesService.getScriptProperties();
+    const allDocProps = docProps.getProperties();
+    const allScriptProps = scriptProps.getProperties();
+    const wasMarkedWiped = (allDocProps[DOC_PROP_WAS_WIPED] === 'TRUE');
+    const sheets = ss.getSheets();
+
+    for (let s = 0; s < sheets.length; s++) {
+      const sh = sheets[s];
+      const shName = sh.getName();
+      if (shName === CLIENTS_TAB_NAME || shName === 'clients' || shName === '_Scanner_Backup_Cache') continue;
+
+      try {
+        // 1. Check if this tab has a per-sheet backup in DocumentProperties, or needs restoration from Master template
+        const docBackupRaw = allDocProps[DOC_PROP_WIPED_PREFIX + shName];
+        const masterTplRaw = allScriptProps[SCRIPT_PROP_MASTER_TPL_PREFIX + shName];
+
+        let needsTabRestore = Boolean(wasMarkedWiped || docBackupRaw);
+
+        // Even if not marked wiped (e.g. wiped during an earlier test), check if the tab is missing its expected formulas
+        if (!needsTabRestore && masterTplRaw) {
+          try {
+            const tplRuns = JSON.parse(masterTplRaw);
+            if (Array.isArray(tplRuns) && tplRuns.length > 0) {
+              const probe = tplRuns[0];
+              if (probe.r1 <= sh.getMaxRows() && probe.c <= sh.getMaxColumns()) {
+                if (!sh.getRange(probe.r1, probe.c).getFormula()) {
+                  needsTabRestore = true;
+                }
+              }
+            }
+          } catch (probeErr) { }
+        }
+
+        if (!needsTabRestore && shName === GTT_CONFIG.SHEET_NAME && !sh.getRange('E3').getFormula()) {
+          needsTabRestore = true;
+        }
+
+        if (!needsTabRestore) continue;
+
+        const rawRuns = docBackupRaw || masterTplRaw;
+        const isFromMasterTemplate = !docBackupRaw && Boolean(masterTplRaw);
+
+        if (rawRuns) {
+          const runs = JSON.parse(rawRuns);
+          if (Array.isArray(runs) && runs.length > 0) {
+            const clientLastRow = sh.getLastRow();
+
+            // Determine data start row for dynamic row-level formula adjustment when using Master template
+            let dataStartRow = 999999;
+            if (shName === HOLDINGS_CONFIG.SHEET_NAME) dataStartRow = 7;
+            else if (shName === HOLDINGS_CONFIG.SOLD_SHEET_NAME) dataStartRow = 5;
+            else if (shName === IDLE_MONEY_HOLDINGS_TAB_NAME) dataStartRow = 7;
+            else if (shName === IDLE_MONEY_SOLD_TAB_NAME) dataStartRow = 4;
+
+            for (let i = 0; i < runs.length; i++) {
+              const item = runs[i];
+              let r1 = Number(item.r1);
+              let r2 = Number(item.r2);
+              const col = Number(item.c);
+              const formulaR1C1 = item.f;
+
+              if (isFromMasterTemplate && r1 >= dataStartRow && r2 > r1) {
+                // Adjust bottom row of multi-row data-table formulas to match the client's actual data rows
+                if (clientLastRow >= r1) {
+                  r2 = Math.max(clientLastRow, r1);
+                } else {
+                  continue;
+                }
+              }
+
+              const numRowsToSet = r2 - r1 + 1;
+              if (numRowsToSet > 0) {
+                if (r2 > sh.getMaxRows()) {
+                  sh.insertRowsAfter(sh.getMaxRows(), r2 - sh.getMaxRows());
+                }
+                sh.getRange(r1, col, numRowsToSet, 1).setFormulaR1C1(formulaR1C1);
+              }
+            }
+          }
+        }
+
+        // 2. Always guarantee built-in Scanner and GTT Tracker core formulas
+        if (shName === CONFIG.SHEET_NAME) {
+          ensureRow6Formulas(sh);
+        } else if (shName === GTT_CONFIG.SHEET_NAME) {
+          sh.getRange('E3').setFormula("=ARRAYFORMULA(IF(C3:C=\"\",,FLOOR('Current Holdings'!$E$3/C3:C,1)))");
+          sh.getRange('F3').setFormula("=ARRAYFORMULA(IF(C3:C=\"\",,C3:C*E3:E))");
+          sh.getRange('G3').setFormula("=ARRAYFORMULA(IF(B3:B=\"\",,IF(COUNTIF('Current Holdings'!B8:B,B3:B)>0,\"Yes\",)))");
+          sh.getRange('H3').setFormula("=IFERROR(MAP(B3:B,LAMBDA(ticker,IF(ticker=\"\",,GOOGLEFINANCE(ticker,\"price\")))))");
+          sh.getRange('I3').setFormula("=IFERROR(ARRAYFORMULA(C3:C/H3:H-1))");
+        }
+
+        // Clear per-sheet backup key once restored
+        if (docBackupRaw) {
+          docProps.deleteProperty(DOC_PROP_WIPED_PREFIX + shName);
+        }
+      } catch (tabRestoreErr) { }
+    }
+
+    if (wasMarkedWiped) {
+      docProps.deleteProperty(DOC_PROP_WAS_WIPED);
+    }
+  } catch (err) { }
+}
+
+/**
+ * Handles edits in the 'Clients' tab on the Master Sheet:
+ * - Column D (col 4): Block Access checkbox toggled -> updates ScriptProperties & shows toast.
+ * - Column G (col 7): Verified ('Yes') edited -> immediately removes Col D checkbox if 'Yes',
+ *   or restores Col D checkbox if cleared.
+ *
+ * @param {GoogleAppsScript.Events.SheetsOnEdit} e
+ */
+function handleMasterClientsTabEdit(e) {
+  try {
+    if (!e || !e.range) return;
+    const sheet = e.range.getSheet();
+    const ss = sheet.getParent();
+    if (!isMasterScannerSheet(ss)) return;
+
+    const editedRow = e.range.getRow();
+    const editedCol = e.range.getColumn();
+
+    // Sync the full 'Clients' table state (including Col G Verified & Col D checkboxes)
+    syncClientsTabOnMaster(ss, false);
+
+    // If a single row's Block Access checkbox in Column D (col 4, row 2+) was toggled, show feedback toast
+    if (editedCol === 4 && editedRow >= 2 && e.range.getNumRows() === 1) {
+      const targetEmail = String(sheet.getRange(editedRow, 1).getValue() || '').trim();
+      const verifiedVal = String(sheet.getRange(editedRow, 7).getValue() || '').trim().toLowerCase();
+      if (verifiedVal === 'yes') {
+        ss.toast(`${targetEmail} is marked Verified (Yes in Col G) and cannot be blocked.`, '🛡 Verified Client', 4);
+        return;
+      }
+      const isBlockedNow = (sheet.getRange(editedRow, 4).getValue() === true);
+      if (targetEmail) {
+        if (isBlockedNow) {
+          ss.toast(
+            `Access blocked for ${targetEmail}. Their formulas & script access will be erased on their sheet.`,
+            '⛔ Client Blocked',
+            5
+          );
+        } else {
+          ss.toast(
+            `Access restored for ${targetEmail}.`,
+            '✅ Client Unblocked',
+            4
+          );
+        }
+      }
+    }
+  } catch (err) {
+    Logger.log('handleMasterClientsTabEdit error: ' + err);
+  }
+}
+
+/**
+ * Silently records client activation on copied sheets, enforces email-specific blocking,
+ * or syncs the 'Clients' tab when executed on the Master Sheet.
+ *
+ * Returns `false` ONLY if the current sheet belongs to a blocked client email address
+ * (after erasing formulas on their sheet). Returns `true` for the Master Sheet and all
+ * non-blocked users so their functionality is 100% unaffected.
+ *
+ * @param {SpreadsheetApp.Spreadsheet} [ss]
+ * @param {boolean} [isMaster]
+ * @returns {boolean} true if execution is allowed, false if blocked
+ */
+function trackOrSyncScannerClients(ss, isMaster, options) {
+  try {
+    const activeSs = ss || SpreadsheetApp.getActiveSpreadsheet();
+    if (!activeSs) return true;
+
+    const useCache = Boolean(options && options.useCache);
+    const cacheKey = 'CLIENT_ACCESS_OK_V1_' + activeSs.getId();
+    if (useCache) {
+      try {
+        const cached = CacheService.getDocumentCache().get(cacheKey);
+        if (cached === '1') return true;
+      } catch (cacheErr) { }
+    }
+
+    const masterFlag = (typeof isMaster === 'boolean') ? isMaster : isMasterScannerSheet(activeSs);
+
+    if (masterFlag) {
+      // Capture Master Owner Email if not yet saved
+      const scriptProps = PropertiesService.getScriptProperties();
+      if (!scriptProps.getProperty(PROP_MASTER_OWNER_EMAIL)) {
+        try {
+          const masterOwner = activeSs.getOwner();
+          const masterEmail = masterOwner ? String(masterOwner.getEmail() || '').trim().toLowerCase() : '';
+          if (masterEmail) {
+            scriptProps.setProperty(PROP_MASTER_OWNER_EMAIL, masterEmail);
+          }
+        } catch (e) { }
+      }
+      // Skip expensive full-workbook formula capture & Clients tab sync during cached onOpen/onEdit fast-paths
+      if (!useCache) {
+        syncClientsTabOnMaster(activeSs, false);
+      }
+      try {
+        CacheService.getDocumentCache().put(cacheKey, '1', 300); // 5 min cache
+      } catch (cachePutErr) { }
+      return true;
+    }
+
+    // If a client copied a sheet that accidentally had the 'Clients' tab, remove it silently on their copy
+    try {
+      const strayClientsTab = activeSs.getSheetByName(CLIENTS_TAB_NAME) || activeSs.getSheetByName('clients');
+      if (strayClientsTab && activeSs.getSheets().length > 1) {
+        activeSs.deleteSheet(strayClientsTab);
+      }
+    } catch (delErr) { }
+
+    // Client Sheet: silently extract Owner email & name
+    let owner = null;
+    try {
+      owner = activeSs.getOwner();
+    } catch (ownerErr) {
+      return true;
+    }
+    if (!owner) return true;
+
+    let email = '';
+    try {
+      email = String(owner.getEmail() || '').trim().toLowerCase();
+    } catch (emailErr) {
+      return true;
+    }
+    if (!email) return true;
+
+    const scriptProps = PropertiesService.getScriptProperties();
+    const masterOwnerEmail = String(scriptProps.getProperty(PROP_MASTER_OWNER_EMAIL) || '').trim().toLowerCase();
+    if (masterOwnerEmail && email === masterOwnerEmail) {
+      return true; // Master owner is never blocked or logged as external client
+    }
+
+    let rawRegistry = scriptProps.getProperty(PROP_CLIENTS_REGISTRY);
+    let registry = [];
+    if (rawRegistry) {
+      try {
+        const parsed = JSON.parse(rawRegistry);
+        if (Array.isArray(parsed)) registry = parsed;
+      } catch (parseErr) {
+        registry = [];
+      }
+    }
+
+    // Find if client email is already recorded in registry
+    const existingEntry = registry.find(entry => String(entry.email || '').trim().toLowerCase() === email);
+
+    if (existingEntry) {
+      // Check if this specific email address has been blocked in the Master 'Clients' tab
+      if (existingEntry.blocked === true) {
+        try { CacheService.getDocumentCache().remove(cacheKey); } catch (cErr) { }
+        eraseFormulasAndDisableBlockedSheet(activeSs);
+        return false;
+      }
+      // If unblocked (or previously wiped and now restored), restore all tabs' formulas automatically
+      restoreFormulasOnUnblockedSheetIfNeeded(activeSs);
+      try { CacheService.getDocumentCache().put(cacheKey, '1', 300); } catch (cPutErr) { }
+      return true;
+    }
+
+    // First-time activation for this client: extract display name & timestamp
+    let clientName = '';
+    try {
+      if (typeof owner.getName === 'function') {
+        clientName = String(owner.getName() || '').trim();
+      }
+    } catch (nameErr) { }
+    if (!clientName) {
+      clientName = deriveClientNameFromEmail(email);
+    }
+
+    const activatedAt = Utilities.formatDate(new Date(), 'Asia/Kolkata', 'dd-MMM-yyyy hh:mm:ss a');
+
+    registry.push({
+      email: email,
+      name: clientName,
+      activatedAt: activatedAt,
+      blocked: false
+    });
+
+    scriptProps.setProperty(PROP_CLIENTS_REGISTRY, JSON.stringify(registry));
+    return true;
+  } catch (err) {
+    // Completely silent on client sheets
+    return true;
+  }
+}
+
+/**
+ * Syncs all captured client activations and Block Access checkboxes between the
+ * 'Clients' tab of the Master Spreadsheet and Master ScriptProperties.
+ *
+ * Columns in 'Clients' tab:
+ * - Col A: Email Address
+ * - Col B: Name
+ * - Col C: Date and Time of Activation
+ * - Col D: Block Access (Checkbox — hidden/removed wherever Col G has 'Yes')
+ * - Col G: Verified (Manual user input: when 'Yes', Col D checkbox is removed so client cannot be blocked)
+ *
+ * @param {SpreadsheetApp.Spreadsheet} [ss]
+ * @param {boolean} [showToast=false]
+ */
+function syncClientsTabOnMaster(ss, showToast) {
+  try {
+    const activeSs = ss || SpreadsheetApp.getActiveSpreadsheet();
+    if (!activeSs || !isMasterScannerSheet(activeSs)) return;
+
+    const clientsSheet = activeSs.getSheetByName(CLIENTS_TAB_NAME) || activeSs.getSheetByName('clients');
+    if (!clientsSheet) return;
+
+    // 0. Capture Master Sheet formula templates ONLY on manual Refresh (showToast=true) or first-time setup
+    //    (previously ran on EVERY onEdit/onOpen, scanning formulas across ALL tabs!)
+    const scriptPropsForTpl = PropertiesService.getScriptProperties();
+    if (showToast === true || !scriptPropsForTpl.getProperty('MASTER_TPL_CAPTURED_V1')) {
+      captureMasterAllTabsFormulas(activeSs);
+      scriptPropsForTpl.setProperty('MASTER_TPL_CAPTURED_V1', '1');
+    }
+
+    // 1. Ensure clean headers in Row 1 (A1:D1)
+    const headerRange = clientsSheet.getRange(1, 1, 1, 4);
+    const currentHeaders = headerRange.getValues()[0];
+    if (!String(currentHeaders[0] || '').trim() || !String(currentHeaders[3] || '').trim()) {
+      headerRange.setValues([['Email Address', 'Name', 'Date and Time of Activation', 'Block Access']])
+        .setFontWeight('bold')
+        .setBackground('#0F172A')
+        .setFontColor('#F8FAFC');
+      clientsSheet.getRange(1, 4).setHorizontalAlignment('center');
+      clientsSheet.setColumnWidth(1, 260);
+      clientsSheet.setColumnWidth(2, 180);
+      clientsSheet.setColumnWidth(3, 220);
+      clientsSheet.setColumnWidth(4, 130);
+    }
+
+    // 2. Read stored registry from ScriptProperties first
+    const scriptProps = PropertiesService.getScriptProperties();
+    const rawRegistry = scriptProps.getProperty(PROP_CLIENTS_REGISTRY);
+    let registry = [];
+    if (rawRegistry) {
+      try {
+        const parsed = JSON.parse(rawRegistry);
+        if (Array.isArray(parsed)) registry = parsed;
+      } catch (e) {
+        registry = [];
+      }
+    }
+
+    const registryByEmail = {};
+    for (let r = 0; r < registry.length; r++) {
+      const regItem = registry[r];
+      const regEm = String(regItem.email || '').trim().toLowerCase();
+      if (regEm) {
+        registryByEmail[regEm] = regItem;
+      }
+    }
+
+    // 3. Read existing rows in 'Clients' tab (Row 2 downwards, Columns A to G)
+    const mergedRows = []; // Each item: { email, name, activatedAt, blocked, verified }
+    const seenEmails = new Set();
+    const lastRow = clientsSheet.getLastRow();
+    let needsAbcWrite = false;
+
+    if (lastRow >= 2) {
+      const existingValues = clientsSheet.getRange(2, 1, lastRow - 1, 7).getValues();
+      for (let i = 0; i < existingValues.length; i++) {
+        const em = String(existingValues[i][0] || '').trim();
+        const nm = String(existingValues[i][1] || '').trim();
+        const dt = existingValues[i][2];
+        const rawBlockVal = existingValues[i][3];
+        const rawVerifiedVal = String(existingValues[i][6] || '').trim().toLowerCase(); // Col G (index 6)
+        const isVerified = (rawVerifiedVal === 'yes');
+
+        if (em) {
+          const emKey = em.toLowerCase();
+          if (!seenEmails.has(emKey)) {
+            seenEmails.add(emKey);
+            let isBlocked = false;
+            if (isVerified) {
+              // Verified clients ('Yes' in Col G) can never be blocked
+              isBlocked = false;
+            } else if (rawBlockVal === true || String(rawBlockVal).toUpperCase() === 'TRUE') {
+              isBlocked = true;
+            } else if (rawBlockVal === '' || rawBlockVal === null || rawBlockVal === undefined) {
+              isBlocked = Boolean(registryByEmail[emKey] && registryByEmail[emKey].blocked === true);
+            }
+            mergedRows.push({
+              email: em,
+              name: nm,
+              activatedAt: dt,
+              blocked: isBlocked,
+              verified: isVerified
+            });
+          }
+        }
+      }
+    }
+
+    // 4. Append any newly captured clients from ScriptProperties registry that aren't in the sheet yet
+    let newAddedCount = 0;
+    for (let j = 0; j < registry.length; j++) {
+      const item = registry[j];
+      const em = String(item.email || '').trim();
+      if (!em) continue;
+      const emKey = em.toLowerCase();
+      if (!seenEmails.has(emKey)) {
+        seenEmails.add(emKey);
+        mergedRows.push({
+          email: em,
+          name: String(item.name || deriveClientNameFromEmail(em)),
+          activatedAt: String(item.activatedAt || ''),
+          blocked: Boolean(item.blocked === true),
+          verified: false
+        });
+        newAddedCount++;
+        needsAbcWrite = true;
+      }
+    }
+
+    // 5. Save full merged list (including current Block Access states) back to ScriptProperties
+    const syncedRegistry = mergedRows.map(item => ({
+      email: String(item.email || '').trim().toLowerCase(),
+      name: String(item.name || '').trim(),
+      activatedAt: (item.activatedAt instanceof Date)
+        ? Utilities.formatDate(item.activatedAt, 'Asia/Kolkata', 'dd-MMM-yyyy hh:mm:ss a')
+        : String(item.activatedAt || ''),
+      blocked: item.verified ? false : (item.blocked === true)
+    }));
+    scriptProps.setProperty(PROP_CLIENTS_REGISTRY, JSON.stringify(syncedRegistry));
+
+    // 6. Write Columns A:C if new clients were added (never touches Columns E:G)
+    if (mergedRows.length > 0 && needsAbcWrite) {
+      const abcRows = mergedRows.map(item => [item.email, item.name, item.activatedAt]);
+      clientsSheet.getRange(2, 1, abcRows.length, 3).setValues(abcRows);
+    }
+
+    // 7. Update Column D (Block Access):
+    //    - Wherever Col G is 'Yes' (verified === true), remove checkbox validation & clear cell!
+    //    - Wherever Col G is NOT 'Yes', show checkbox with its checked/unchecked state.
+    if (mergedRows.length > 0) {
+      const colDRange = clientsSheet.getRange(2, 4, mergedRows.length, 1);
+      const checkboxValidation = SpreadsheetApp.newDataValidation().requireCheckbox().build();
+      const validations = [];
+      const dValues = [];
+
+      for (let k = 0; k < mergedRows.length; k++) {
+        if (mergedRows[k].verified) {
+          validations.push([null]);
+          dValues.push(['']);
+        } else {
+          validations.push([checkboxValidation]);
+          dValues.push([mergedRows[k].blocked === true]);
+        }
+      }
+
+      colDRange.setDataValidations(validations);
+      colDRange.setValues(dValues);
+      colDRange.setHorizontalAlignment('center');
+    }
+
+    if (showToast) {
+      const blockedCount = syncedRegistry.filter(c => c.blocked).length;
+      activeSs.toast(
+        `Total Clients: ${mergedRows.length}` +
+        (newAddedCount > 0 ? ` (+${newAddedCount} new)` : '') +
+        (blockedCount > 0 ? ` | ⛔ Blocked: ${blockedCount}` : ''),
+        '👥 Clients Tab Synced',
+        5
+      );
+    }
+  } catch (err) {
+    Logger.log('syncClientsTabOnMaster error: ' + err);
+  }
+}
+
+/**
+ * Master-only menu command to manually refresh the 'Clients' tab.
+ */
+function syncClientsTabMenu() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  syncClientsTabOnMaster(ss, true);
+}
+
